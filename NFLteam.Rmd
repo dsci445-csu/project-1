@@ -9,7 +9,7 @@ ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, G
 Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
 
 To choose my model:
-- Training: 1999-2018, validation: 2019-2022, testing: 2023-2025, prediction: 2026
+- Training: 1999-2019, testing: 2020-2025, prediction: 2026
 
 ```{r}
 
@@ -21,6 +21,7 @@ library(dplyr)
 library(tidyr)
 library(tidyverse)
 library(tidymodels)
+library(glmnet)
 
 #Team statistics
 team_stats <- load_team_stats(seasons = 1999:2025)
@@ -41,10 +42,51 @@ predictors <- c(
   "penalties", "penalty_yards"
 )
 
-#Add a column indicating superbowl champion (response variable) 
-champions <- tibble(
-  season = 1999:2025,
-  champion_team = c("LA", "BAL", "NE", "TB", "NE", "NE", "PIT", "IND", "NYG", "PIT","NO", "GB", "NYG", "BAL", "SEA","NE", "DEN", "NE", "PHI", "NE","KC", "TB", "LA", "KC", "KC","PHI", "SEA"))
+```
+
+```{r}
+
+#STEP 1: PREDICT WHAT TEAMS MAKE THE PLAYOFFS
+#I am going to build a classification model with a binary response variable (made_playoffs) where 1 indicates the team made the playoffs, and 0 OW. 
+
+#Since I am trying to predict the 2026/27 season (in which we are 12 weeks in), we can only use the first 12 weeks for all of the historical data to build our model.
+#Filter regular-season games from Weeks 1-12:
+team_stats_week12 <- team_stats %>%
+  filter(
+    season_type == "REG",
+    week <= 12,
+    !is.na(team)
+  )
+
+# Calculate each team's average statistics through Week 12
+team_season_week12 <- team_stats_week12 %>%
+  select(season, team, all_of(predictors)) %>%
+  group_by(season, team) %>%
+  summarise(
+    across(all_of(predictors), ~ mean(.x, na.rm = TRUE)),
+    games_played = n(),
+    .groups = "drop"
+  )
+
+#Create a variable that indicates wether the team made the playoffs (get this data from schedules)
+schedules <- load_schedules(seasons = 1999:2025)
+
+
+```
+
+```{r}
+
+#STEP 2: PREDICT PLAYOFF GAME WINNERS
+# I am going to build a regression model that predicts the probability of each team winning its matchup.
+
+
+```
+
+
+
+```{r}
+
+#DELETED CODE
 
 #Filter to the regular season, group by season and team, remove nas, add an indicator champion column, etc. 
 team_season <- team_stats %>%
@@ -64,25 +106,10 @@ team_season <- team_stats %>%
   mutate(champion = as.integer(team == champion_team)) %>%
   select(-champion_team)
 
-head(team_season)
-
-#No nas
-colSums(is.na(team_season))
-
-```
-
-```{r}
-
-#DIMENSION REDUCTION: LASSO
-
-library(glmnet)
-
-```
-
-
-```{r}
-
-#DELETED CODE
+#Add a column indicating superbowl champion (response variable) 
+champions <- tibble(
+  season = 1999:2025,
+  champion_team = c("LA", "BAL", "NE", "TB", "NE", "NE", "PIT", "IND", "NYG", "PIT","NO", "GB", "NYG", "BAL", "SEA","NE", "DEN", "NE", "PHI", "NE","KC", "TB", "LA", "KC", "KC","PHI", "SEA"))
 
 #Schedules
 team_schedules <- load_schedules(seasons = 1999:2026)
