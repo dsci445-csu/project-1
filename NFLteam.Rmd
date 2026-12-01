@@ -174,7 +174,28 @@ lasso_coefficients <- coef(
   s = "lambda.min"
 )
 
+#Random forest? Maybe the relationships are not linear
+install.packages("randomForest")
+library(randomForest)
 
+#Fit model
+rf_model <- randomForest(
+  x = x_train,
+  y = as.factor(y_train),
+  ntree = 500,
+  importance = TRUE
+)
+#Test model
+rf_probability <- predict(
+  rf_model,
+  newdata = x_test,
+  type = "prob"
+)[, "1"]
+#Calculate error rate
+rf_mse <- mean(
+  (y_test - rf_probability)^2
+)
+#Random forest test MSE = 0.1623434
 
 
 ```
