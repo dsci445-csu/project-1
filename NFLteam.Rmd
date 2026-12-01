@@ -13,7 +13,8 @@ To choose my model:
 
 ```{r}
 
-#LOAD/CLEAN TEAM DATA
+#STEP 0: LOAD/CLEAN/PLAY WITH TEAM DATA
+
 
 install.packages("nflreadr")
 library(nflreadr)
@@ -42,12 +43,23 @@ predictors <- c(
   "penalties", "penalty_yards"
 )
 
+#I also want to try ridge/lasso with all of the predictors
+all_predictors <- team_stats %>%
+  select(where(is.numeric)) %>%
+  select(-season, -week) %>%
+  names()
+all_predictors <- setdiff(all_predictors, "passing_cpoe")
+
+
 ```
 
 ```{r}
 
-#STEP 1: PREDICT WHAT TEAMS MAKE THE PLAYOFFS
-#I am going to build a classification model with a binary response variable (made_playoffs) where 1 indicates the team made the playoffs, and 0 OW. 
+#STEP 1: BUILD MODEL TO PREDICT PLAYOFF CONTESTANTS
+
+
+
+#I am going to build a model with a binary response variable (made_playoffs) where 1 indicates the team made the playoffs, and 0 OW. 
 
 #Since I am trying to predict the 2026/27 season (in which we are 12 weeks in), we can only use the first 12 weeks for all of the historical data to build our model.
 #Filter regular-season games from Weeks 1-12 (and remove NA teams):
@@ -57,7 +69,6 @@ team_stats_week12 <- team_stats %>%
     week <= 12,
     !is.na(team)
   )
-
 # Calculate each team's average statistics through Week 12
 team_season_week12 <- team_stats_week12 %>%
   select(season, team, all_of(predictors)) %>%
@@ -155,7 +166,6 @@ lasso_cv <- cv.glmnet(
   family = "binomial",
   alpha = 1
 )
-
 #Use that lambda value to get predictions for probability of making playoffs
 lasso_probability <- predict(
   lasso_cv,
@@ -197,14 +207,200 @@ rf_mse <- mean(
 )
 #Random forest test MSE = 0.1623434
 
+#RIDGE
+#This might help with correlated predictors
+#Fit model and run CV on lambdas
+ridge_cv <- cv.glmnet(
+  x_train,
+  y_train,
+  family = "binomial",
+  alpha = 0
+)
+#Use that lambda value to get predictions for probability of making playoffs
+ridge_probability <- predict(
+  ridge_cv,
+  newx = x_test,
+  s = "lambda.min",
+  type = "response"
+)
+#Calculate test mse 
+ridge_mse <- mean(
+  (y_test - ridge_probability)^2
+)
+#Ridge logistic regression test mse = 0.158177
+
+#All predictors?
+team_season_week12_all <- team_stats %>%
+  filter(
+    season_type == "REG",
+    week <= 12,
+    !is.na(team)
+  ) %>%
+  select(season, week, team, all_of(all_predictors)) %>%
+  group_by(season, team) %>%
+  summarise(
+    across(all_of(all_predictors), ~ mean(.x, na.rm = TRUE)),
+    games_played = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    across(all_of(all_predictors),
+           ~ ifelse(is.nan(.x), NA_real_, .x))
+  ) %>%
+  filter(!(team == "JAX" & season %in% c(2001, 2002))) %>%
+  left_join(playoff_teams, by = c("season", "team")) %>%
+  mutate(made_playoffs = coalesce(made_playoffs, 0L))
+
+train_data_all <- team_season_week12_all %>%
+  filter(season >= 1999, season <= 2019)
+
+test_data_all <- team_season_week12_all %>%
+  filter(season >= 2020, season <= 2025)
+
+x_train_all <- train_data_all %>%
+  select(all_of(all_predictors)) %>%
+  as.matrix()
+
+x_test_all <- test_data_all %>%
+  select(all_of(all_predictors)) %>%
+  as.matrix()
+
+y_train_all <- train_data_all$made_playoffs
+y_test_all <- test_data_all$made_playoffs
+
+#LASSO all
+lasso_cv_all <- cv.glmnet(
+  x_train_all,
+  y_train_all,
+  family = "binomial",
+  alpha = 1
+)
+lasso_probability_all <- predict(
+  lasso_cv_all,
+  newx = x_test_all,
+  s = "lambda.min",
+  type = "response"
+)
+lasso_mse_all <- mean(
+  (y_test_all - lasso_probability_all)^2
+)
+#Lasso logistic regression test mse using all predictors: 0.153458
+
+#Ridge all
+ridge_cv_all <- cv.glmnet(
+  x_train_all,
+  y_train_all,
+  family = "binomial",
+  alpha = 0
+)
+ridge_probability_all <- predict(
+  ridge_cv_all,
+  newx = x_test_all,
+  s = "lambda.min",
+  type = "response"
+)
+ridge_mse_all <- mean(
+  (y_test_all - ridge_probability_all)^2
+)
+#Ridge logistic regression test mse using all predictors: 0.1532842
+
+#I just want to create a table
+model_comparison <- data.frame(
+  Model = c(
+    "Logistic Regression (28 predictors)",
+    "LASSO (28 predictors)",
+    "Random Forest (28 predictors)",
+    "Ridge (28 predictors)",
+    "LASSO (128 predictors)",
+    "Ridge (128 predictors)"
+  ),
+  Test_MSE = c(
+    logistic_mse,
+    lasso_mse,
+    rf_mse,
+    ridge_mse,
+    lasso_mse_all,
+    ridge_mse_all
+  )
+)
+model_comparison <- model_comparison %>%
+  arrange(Test_MSE)
+model_comparison
+
 
 ```
 
 ```{r}
 
-#STEP 2: PREDICT PLAYOFF GAME WINNERS
-# I am going to build a regression model that predicts the probability of each team winning its matchup.
+#STEP 2: PREDICT 2026 PLAYOFF GAME WINNERS
 
+
+
+
+# I am going to use my final ridge model to predict the probability of each team winning its matchup.
+
+#Train final model on ALL historical data (regular season, first 12 weeks, etc)
+x_final <- team_season_week12_all %>%
+  select(all_of(all_predictors)) %>%
+  as.matrix()
+y_final <- team_season_week12_all$made_playoffs
+
+ridge_final <- cv.glmnet(
+  x_final,
+  y_final,
+  family = "binomial",
+  alpha = 0
+)
+
+#Predict on 2026 data
+team_stats_2026 <- load_team_stats(seasons = 2026)
+#Format/clean 2026 data to match model input
+team_season_week12_2026 <- team_stats_2026 %>%
+  filter(
+    season_type == "REG",
+    week <= 12,
+    !is.na(team)
+  ) %>%
+  select(season, week, team, all_of(all_predictors)) %>%
+  group_by(season, team) %>%
+  summarise(
+    across(all_of(all_predictors), ~ mean(.x, na.rm = TRUE)),
+    games_played = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    across(
+      all_of(all_predictors),
+      ~ ifelse(is.nan(.x), NA_real_, .x)
+    )
+  )
+
+#Model input for 2026
+x_2026 <- team_season_week12_2026 %>%
+  select(all_of(all_predictors)) %>%
+  as.matrix()
+
+#Predict 2026 playoff probabilities using final ridge model with select lambda
+playoff_probabilities <- predict(
+  ridge_final,
+  newx = x_2026,
+  s = "lambda.min",
+  type = "response"
+)
+
+#Add probabilities to team data
+team_predictions_2026 <- team_season_week12_2026 %>%
+  mutate(
+    playoff_probability = as.numeric(playoff_probabilities)
+  ) %>%
+  arrange(desc(playoff_probability))
+
+#Final probabilities!
+team_predictions_2026 %>%
+  select(team, playoff_probability) %>%
+  print(n = Inf)
+
+#
 
 ```
 
