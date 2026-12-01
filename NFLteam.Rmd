@@ -4,11 +4,6 @@ output: pdf_document
 ---
 
 Goal: predict the Superbowl outcome in 2027 using all of the past data in the nflreadr data set
-
-ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, GAM, trees
-Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
-
-To choose my model:
 - Training: 1999-2019, testing: 2020-2025, prediction: 2026
 
 ```{r}
@@ -166,7 +161,7 @@ lasso_cv <- cv.glmnet(
   family = "binomial",
   alpha = 1
 )
-#Use that lambda value to get predictions for probability of making playoffs
+#Use that lambda value/model to test probability of making playoffs
 lasso_probability <- predict(
   lasso_cv,
   newx = x_test,
@@ -260,11 +255,9 @@ test_data_all <- team_season_week12_all %>%
 x_train_all <- train_data_all %>%
   select(all_of(all_predictors)) %>%
   as.matrix()
-
 x_test_all <- test_data_all %>%
   select(all_of(all_predictors)) %>%
   as.matrix()
-
 y_train_all <- train_data_all$made_playoffs
 y_test_all <- test_data_all$made_playoffs
 
@@ -464,6 +457,103 @@ predicted_playoff_teams %>%
 
 
 ```{r}
+
+#STEP 3: CREATE A MODEL THAT PREDICTS THE WINNER OF EACH PLAYOFF MATCH
+#Start by making a dataset of every historical playoff game: home and away team, differences in team stats, who won, etc
+#Observation: One playoff matchup (two teams).
+#Predictors: Differences between the two teams average statistics through Week 12
+#Responses: team_a_win proabbility (1 = Team A won, 0 = Team A lost).
+
+#I need to load schedules because it has the matchup outcomes from historical playoff games (which is going to be our response)
+playoff_games <- schedules %>%
+  filter(
+    game_type %in% c("WC", "DIV", "CON", "SB")
+  ) %>%
+  select(
+    season,
+    week,
+    game_type,
+    home_team,
+    away_team,
+    home_score,
+    away_score
+  ) %>%
+  mutate(
+    winner = ifelse(home_score > away_score, home_team, away_team),
+    loser = ifelse(home_score > away_score, away_team, home_team),
+    team_a_win = ifelse(home_score > away_score, 1, 0)
+  )
+
+#Recode old team names again
+playoff_games <- playoff_games %>%
+  mutate(
+    home_team = recode(
+      home_team,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    ),
+    away_team = recode(
+      away_team,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    )
+  )
+
+#Join the matchup stats with the historical team_stats data from before week 12, with all 128 predictors
+# Select and rename home team statistics
+home_stats <- team_season_week12_all %>%
+  select(season, team, all_of(all_predictors), games_played) %>%
+  rename_with(
+    ~ paste0(.x, "_home"),
+    all_of(all_predictors)
+  ) %>%
+  rename(games_played_home = games_played)
+
+# Select and rename away team statistics
+away_stats <- team_season_week12_all %>%
+  select(season, team, all_of(all_predictors), games_played) %>%
+  rename_with(
+    ~ paste0(.x, "_away"),
+    all_of(all_predictors)
+  ) %>%
+  rename(games_played_away = games_played)
+
+# Join both teams' statistics to each playoff game
+playoff_games_stats <- playoff_games %>%
+  left_join(
+    home_stats,
+    by = c("season", "home_team" = "team")
+  ) %>%
+  left_join(
+    away_stats,
+    by = c("season", "away_team" = "team")
+  )
+
+#Create home-away differences for all 128 predictors 
+for (stat in all_predictors) {
+  home_col <- paste0(stat, "_home")
+  away_col <- paste0(stat, "_away")
+  diff_col <- paste0(stat, "_diff")
+
+  playoff_games_stats[[diff_col]] <-
+    playoff_games_stats[[home_col]] -
+    playoff_games_stats[[away_col]]
+}
+
+game_predictors <- paste0(all_predictors, "_diff")
+x_games <- playoff_games_stats %>%
+  select(all_of(game_predictors)) %>%
+  as.matrix()
+y_games <- playoff_games_stats$team_a_win
+
+
+```
+
+```{r}
+
+
 
 #WILD CARD ROUND (#2vs#7, #3vs#6, #4vs#5)
 
