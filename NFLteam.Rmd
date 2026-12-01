@@ -126,17 +126,7 @@ test_data %>%
   select(season, team, made_playoffs,
          predicted_probability, predicted_playoffs) %>%
   arrange(season, desc(predicted_probability))
-#Calculate error rates
-test_results <- test_data %>%
-  mutate(
-    actual = factor(made_playoffs, levels = c(0, 1)),
-    predicted = factor(predicted_playoffs, levels = c(0, 1))
-  )
-conf_mat(
-  test_results,
-  truth = actual,
-  estimate = predicted
-)
+#Calculate error rate
 logistic_mse <- mean(
   (test_data$made_playoffs -
      test_data$predicted_probability)^2
@@ -144,7 +134,46 @@ logistic_mse <- mean(
 #Logistic test MSE = 0.1628799
 
 #LASSO
-#A lot of the predictors I am using are related, so LASSO logistic regression might be better than logistic regression
+#A lot of the predictors I am using are related, so LASSO logistic regression might be better than logistic regression to prevent overfitting
+#Prepare training/testing for LASSO
+x_train <- train_data %>%
+  select(-season, -team, -games_played, -made_playoffs) %>%
+  as.matrix()
+y_train <- train_data$made_playoffs
+x_test <- test_data %>%
+  select(-season, -team, -games_played, -made_playoffs,
+         -predicted_probability, -predicted_playoffs) %>%
+  as.matrix()
+y_test <- test_data$made_playoffs
+
+set.seed(123)
+
+#Fit model and use CV to find best lambda
+lasso_cv <- cv.glmnet(
+  x_train,
+  y_train,
+  family = "binomial",
+  alpha = 1
+)
+
+#Use that lambda value to get predictions for probability of making playoffs
+lasso_probability <- predict(
+  lasso_cv,
+  newx = x_test,
+  s = "lambda.min",
+  type = "response"
+)
+#Calculate error rate
+lasso_mse <- mean(
+  (y_test - lasso_probability)^2
+)
+#LASSO logistic test MSE = 0.1605852...not much better!
+
+lasso_coefficients <- coef(
+  lasso_cv,
+  s = "lambda.min"
+)
+
 
 
 
