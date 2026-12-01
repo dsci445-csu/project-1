@@ -3,42 +3,86 @@ title: "NFL Team Analysis"
 output: pdf_document
 ---
 
+Goal: predict the Superbowl outcome in 2027 using all of the past data in the nflreadr data set
+
+ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, GAM, trees
+Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
+
+To choose my model:
+- Training: 1999-2018, validation: 2019-2022, testing: 2023-2025, prediction: 2026
+
 ```{r}
 
-#Load/clean all data
+#LOAD/CLEAN TEAM DATA
+
 install.packages("nflreadr")
-#Availible functions in nflreadr package: load_pbp(), load_player_stats(), load_rosters(), load_schedules(), load_teams()
 library(nflreadr)
 library(dplyr)
 library(tidyr)
 library(tidyverse)
 library(tidymodels)
 
-
 #Team statistics
 team_stats <- load_team_stats(seasons = 1999:2025)
-head(team_stats)
-team_stats <- team_stats %>%
-  filter(season_type == "REG") %>%
-  select(
-    season,
-    week,
-    game_id,
-    team,
-    opponent_team,
-    passing_yards,
-    passing_tds,
-    passing_interceptions,
-    rushing_yards,
-    rushing_tds,
-    def_sacks,
-    def_interceptions,
-    def_tds,
-    fumbles_lost_total,
-    fg_pct,
-    pt_net_yards
-  )
+predictors <- c(
+  "completions", "attempts", "passing_yards",
+  "passing_tds", "passing_interceptions",
+  "sacks_suffered", "passing_first_downs",
+  "passing_epa",
+  "carries", "rushing_yards", "rushing_tds",
+  "rushing_first_downs", "rushing_epa",
+  "def_sacks", "def_interceptions",
+  "def_tackles_for_loss", "def_fumbles_forced",
+  "def_qb_hits", "def_pass_defended",
+  "def_tds", "def_safeties",
+  "fumbles_lost_total",
+  "punt_return_yards", "kickoff_return_yards",
+  "pt_net_yards", "special_teams_tds",
+  "penalties", "penalty_yards"
+)
 
+#Add a column indicating superbowl champion (response variable) 
+champions <- tibble(
+  season = 1999:2025,
+  champion_team = c("LA", "BAL", "NE", "TB", "NE", "NE", "PIT", "IND", "NYG", "PIT","NO", "GB", "NYG", "BAL", "SEA","NE", "DEN", "NE", "PHI", "NE","KC", "TB", "LA", "KC", "KC","PHI", "SEA"))
+
+#Filter to the regular season, group by season and team, remove nas, add an indicator champion column, etc. 
+team_season <- team_stats %>%
+  filter(season_type == "REG", !is.na(team)) %>%
+  select(season, week, team, all_of(predictors)) %>%
+  group_by(season, team) %>%
+  summarise(
+    across(
+      all_of(predictors),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    games_played = n(),
+    .groups = "drop"
+  ) %>%
+  filter(!(team == "JAX" & season %in% c(2001, 2002))) %>%
+  left_join(champions, by = "season") %>%
+  mutate(champion = as.integer(team == champion_team)) %>%
+  select(-champion_team)
+
+head(team_season)
+
+#No nas
+colSums(is.na(team_season))
+
+```
+
+```{r}
+
+#DIMENSION REDUCTION: LASSO
+
+library(glmnet)
+
+```
+
+
+```{r}
+
+#DELETED CODE
 
 #Schedules
 team_schedules <- load_schedules(seasons = 1999:2026)
@@ -78,6 +122,38 @@ game_data <- game_data %>%
     winner
   )
 
+#Handle mismatched team abbreviations
+schedule_teams <- game_data %>%
+  select(team_a, team_b) %>%
+  pivot_longer(
+    cols = everything(),
+    values_to = "team"
+  ) %>%
+  distinct(team) %>%
+  pull(team)
+stats_teams <- team_stats %>%
+  distinct(team) %>%
+  pull(team)
+# Teams appearing in schedules but not statistics
+setdiff(schedule_teams, stats_teams)
+# Teams appearing in statistics but not schedules
+setdiff(stats_teams, schedule_teams)
+game_data <- game_data %>%
+  mutate(
+    team_a = recode(
+      team_a,
+      "OAK" = "LV",
+      "STL" = "LA",
+      "SD" = "LAC"
+    ),
+    team_b = recode(
+      team_b,
+      "OAK" = "LV",
+      "STL" = "LA",
+      "SD" = "LAC"
+    )
+  )
+
 
 #I want to make a new predictor that calculates the teams average stats (stats_cols) before the game
 stat_cols <- c(
@@ -94,17 +170,25 @@ stat_cols <- c(
   "pt_net_yards"
 )
 team_stats <- team_stats %>%
-  arrange(season, team, week, game_id) %>%
-  group_by(season, team) %>%
-  #I had to look up how to do a lot of this
+  arrange(season, week, game_id) %>%
+  group_by(team) %>%
   mutate(
     across(
       all_of(stat_cols),
       ~ {
-        total <- lag(cumsum(replace_na(.x, 0)), default = 0)
-        games <- lag(cumsum(!is.na(.x)), default = 0)
+        # Cumulative total and count of previous games
+        total <- cumsum(replace_na(.x, 0))
+        games <- cumsum(!is.na(.x))
 
-        if_else(games > 0, total / games, NA_real_)
+        # Subtract current game so it is not included
+        previous_total <- lag(total, default = 0)
+        previous_games <- lag(games, default = 0)
+
+        if_else(
+          previous_games > 0,
+          previous_total / previous_games,
+          NA_real_
+        )
       },
       .names = "{.col}_avg"
     )
@@ -112,21 +196,13 @@ team_stats <- team_stats %>%
   ungroup()
 #Add the averages to the game data
 home_stats <- team_stats %>%
-  select(
-    game_id,
-    team,
-    ends_with("_avg")
-  ) %>%
+  select(game_id, team, ends_with("_avg")) %>%
   rename_with(
     ~ paste0("home_", .x),
     ends_with("_avg")
   )
 away_stats <- team_stats %>%
-  select(
-    game_id,
-    team,
-    ends_with("_avg")
-  ) %>%
+  select(game_id, team, ends_with("_avg")) %>%
   rename_with(
     ~ paste0("away_", .x),
     ends_with("_avg")
@@ -141,21 +217,28 @@ game_data <- game_data %>%
     by = c("game_id" = "game_id", "team_b" = "team")
   )
 
+#Difference in averages
+for (stat in stat_cols) {
+  home_col <- paste0("home_", stat, "_avg")
+  away_col <- paste0("away_", stat, "_avg")
+  diff_col <- paste0(stat, "_diff")
+
+  game_data[[diff_col]] <-
+    game_data[[home_col]] - game_data[[away_col]]
+}
+
+#Remove NAS
+model_data <- game_data %>%
+  filter(
+    game_type == "REG",
+    !is.na(winner),
+    if_all(all_of(paste0(stat_cols, "_diff")), ~ !is.na(.x))
+  )
+
+
+
 ```
-Goal: predict the Superbowl outcome in 2027 using all of the past data in the nflreadr data set
 
-ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, GAM, trees
-Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
-
-To choose my model:
-- Training: 1999-2018, validation: 2019-2022, testing: 2023-2025, prediction: 2026
-- I will use regular-season team statistics only for predictors (statistics that were available before the game being predicted).
-
-- First, I need to predict which 14 teams will make the playoffs. I will use my model to predict the rest of the 2026 season regular game outcomes. Then, I will add predicted wins and losses to each team's existing record and calculate projected final standings. I will use these final standings to select the 7 playoff teams from each conference according to NFL playoff qualification rules.
-
-- Then, I will predict the individual playoff games and work through the bracket until I reach the Super Bowl. The response variable is whether Team A wins (1) or loses (0), and my predictors will be differences between Team A and Team B's regular-season statistics. Each observation represents one game. 
-
-- Probability of each team making the playoffs/winning
 
 
 
