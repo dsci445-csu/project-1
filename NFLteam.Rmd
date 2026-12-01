@@ -50,7 +50,7 @@ predictors <- c(
 #I am going to build a classification model with a binary response variable (made_playoffs) where 1 indicates the team made the playoffs, and 0 OW. 
 
 #Since I am trying to predict the 2026/27 season (in which we are 12 weeks in), we can only use the first 12 weeks for all of the historical data to build our model.
-#Filter regular-season games from Weeks 1-12:
+#Filter regular-season games from Weeks 1-12 (and remove NA teams):
 team_stats_week12 <- team_stats %>%
   filter(
     season_type == "REG",
@@ -68,8 +68,84 @@ team_season_week12 <- team_stats_week12 %>%
     .groups = "drop"
   )
 
-#Create a variable that indicates wether the team made the playoffs (get this data from schedules)
 schedules <- load_schedules(seasons = 1999:2025)
+playoff_teams <- schedules %>%
+  filter(game_type %in% c("WC", "DIV", "CON", "SB")) %>%
+  select(season, home_team, away_team) %>%
+  pivot_longer(
+    cols = c(home_team, away_team),
+    values_to = "team"
+  ) %>%
+  distinct(season, team) %>%
+  mutate(made_playoffs = 1)
+#Fix old team names 
+playoff_teams <- playoff_teams %>%
+  mutate(
+    team = recode(
+      team,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    )
+  ) %>%
+  distinct(season, team, .keep_all = TRUE)
+#Create an indicator variable that indicates whether the team made the playoffs (JAX was incomplete in 2001 and 2002, so remove those)
+team_season_week12 <- team_season_week12 %>%
+  filter(!(team == "JAX" & season %in% c(2001, 2002))) %>%
+  left_join(playoff_teams, by = c("season", "team")) %>%
+  mutate(made_playoffs = coalesce(made_playoffs, 0L))
+
+#START BUILDING MODELS
+
+#Split training and testing
+train_data <- team_season_week12 %>%
+  filter(season >= 1999, season <= 2019)
+test_data <- team_season_week12 %>%
+  filter(season >= 2020, season <= 2025)
+
+#LOGISTIC REGRESSION
+#Models the probability of each team making the playoffs using all of our selected predictors
+#Fit model
+logistic_model <- glm(
+  made_playoffs ~ . - season - team - games_played,
+  data = train_data,
+  family = binomial
+)
+#Test model/add rows to test_data for our models predicted response
+test_data$predicted_probability <- predict(
+  logistic_model,
+  newdata = test_data,
+  type = "response"
+)
+test_data$predicted_playoffs <- ifelse(
+  test_data$predicted_probability >= 0.5,
+  1,
+  0
+)
+test_data %>%
+  select(season, team, made_playoffs,
+         predicted_probability, predicted_playoffs) %>%
+  arrange(season, desc(predicted_probability))
+#Calculate error rates
+test_results <- test_data %>%
+  mutate(
+    actual = factor(made_playoffs, levels = c(0, 1)),
+    predicted = factor(predicted_playoffs, levels = c(0, 1))
+  )
+conf_mat(
+  test_results,
+  truth = actual,
+  estimate = predicted
+)
+logistic_mse <- mean(
+  (test_data$made_playoffs -
+     test_data$predicted_probability)^2
+)
+#Logistic test MSE = 0.1628799
+
+#LASSO
+#A lot of the predictors I am using are related, so LASSO logistic regression might be better than logistic regression
+
 
 
 ```
