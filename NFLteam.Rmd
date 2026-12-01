@@ -5,27 +5,153 @@ output: pdf_document
 
 ```{r}
 
-#Load all data
+#Load/clean all data
 install.packages("nflreadr")
+#Availible functions in nflreadr package: load_pbp(), load_player_stats(), load_rosters(), load_schedules(), load_teams()
 library(nflreadr)
-#Availible functions in package: load_pbp(), load_player_stats(), load_rosters(), load_schedules(), load_teams()
 library(dplyr)
-team_data <- load_team_stats(seasons = 1999:2025)
-head(team_data)
+library(tidyr)
+library(tidyverse)
+library(tidymodels)
 
 
+#Team statistics
+team_stats <- load_team_stats(seasons = 1999:2025)
+head(team_stats)
+team_stats <- team_stats %>%
+  filter(season_type == "REG") %>%
+  select(
+    season,
+    week,
+    game_id,
+    team,
+    opponent_team,
+    passing_yards,
+    passing_tds,
+    passing_interceptions,
+    rushing_yards,
+    rushing_tds,
+    def_sacks,
+    def_interceptions,
+    def_tds,
+    fumbles_lost_total,
+    fg_pct,
+    pt_net_yards
+  )
+
+
+#Schedules
+team_schedules <- load_schedules(seasons = 1999:2026)
+head(team_schedules)
+game_data <- team_schedules %>%
+  filter(
+    season >= 1999,
+    season <= 2025,
+    game_type %in% c("REG", "POST"),
+    !is.na(home_score),
+    !is.na(away_score)
+  ) %>%
+  mutate(
+    team_a = home_team,
+    team_b = away_team,
+    score_diff = home_score - away_score,
+    # New response variable
+    winner = ifelse(score_diff > 0, 1,
+                    ifelse(score_diff < 0, 0, NA))
+  )
+#Columns I am going to use 
+game_data <- game_data %>%
+  select(
+    game_id,
+    season,
+    game_type,
+    week,
+    gameday,
+    team_a,
+    team_b,
+    home_rest,
+    away_rest,
+    div_game,
+    roof,
+    temp,
+    wind,
+    winner
+  )
+
+
+#I want to make a new predictor that calculates the teams average stats (stats_cols) before the game
+stat_cols <- c(
+  "passing_yards",
+  "passing_tds",
+  "passing_interceptions",
+  "rushing_yards",
+  "rushing_tds",
+  "def_sacks",
+  "def_interceptions",
+  "def_tds",
+  "fumbles_lost_total",
+  "fg_pct",
+  "pt_net_yards"
+)
+team_stats <- team_stats %>%
+  arrange(season, team, week, game_id) %>%
+  group_by(season, team) %>%
+  #I had to look up how to do a lot of this
+  mutate(
+    across(
+      all_of(stat_cols),
+      ~ {
+        total <- lag(cumsum(replace_na(.x, 0)), default = 0)
+        games <- lag(cumsum(!is.na(.x)), default = 0)
+
+        if_else(games > 0, total / games, NA_real_)
+      },
+      .names = "{.col}_avg"
+    )
+  ) %>%
+  ungroup()
+#Add the averages to the game data
+home_stats <- team_stats %>%
+  select(
+    game_id,
+    team,
+    ends_with("_avg")
+  ) %>%
+  rename_with(
+    ~ paste0("home_", .x),
+    ends_with("_avg")
+  )
+away_stats <- team_stats %>%
+  select(
+    game_id,
+    team,
+    ends_with("_avg")
+  ) %>%
+  rename_with(
+    ~ paste0("away_", .x),
+    ends_with("_avg")
+  )
+game_data <- game_data %>%
+  left_join(
+    home_stats,
+    by = c("game_id" = "game_id", "team_a" = "team")
+  ) %>%
+  left_join(
+    away_stats,
+    by = c("game_id" = "game_id", "team_b" = "team")
+  )
 
 ```
-#Goal: predict the Superbowl outcome in 2027 using all of the past data in the nflreadr data set
-#ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, GAM, trees
-#Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
+Goal: predict the Superbowl outcome in 2027 using all of the past data in the nflreadr data set
 
-To choose my model.
+ML methods: KNN, linear/logistic regression\MLR, LDA/QDA, polynomial, splines, GAM, trees
+Feature selection methods: subset selection, ridge, LASSO, tuning, PCR, PLS
+
+To choose my model:
 - Training: 1999-2018, validation: 2019-2022, testing: 2023-2025, prediction: 2026
-- I will use regular-season team statistics ONLY for predictors (statistics that were available before the game being predicted).
+- I will use regular-season team statistics only for predictors (statistics that were available before the game being predicted).
 
-
-- First, I need to predict which 14 teams will make the playoffs. I will use my model to predict the rest of the 2026 season regular game outcomes. Them, I will add predicted wins and losses to each team's existing record and calculate projected final standings. I will use these final standings to select the 7 playoff teams from each conference according to NFL playoff qualification rules.
+- First, I need to predict which 14 teams will make the playoffs. I will use my model to predict the rest of the 2026 season regular game outcomes. Then, I will add predicted wins and losses to each team's existing record and calculate projected final standings. I will use these final standings to select the 7 playoff teams from each conference according to NFL playoff qualification rules.
 
 - Then, I will predict the individual playoff games and work through the bracket until I reach the Super Bowl. The response variable is whether Team A wins (1) or loses (0), and my predictors will be differences between Team A and Team B's regular-season statistics. Each observation represents one game. 
 
