@@ -459,6 +459,9 @@ predicted_playoff_teams %>%
 ```{r}
 
 #STEP 3: CREATE A MODEL THAT PREDICTS THE WINNER OF EACH PLAYOFF MATCH
+
+
+
 #Start by making a dataset of every historical playoff game: home and away team, differences in team stats, who won, etc
 #Observation: One playoff matchup (two teams).
 #Predictors: Differences between the two teams average statistics through Week 12
@@ -547,6 +550,103 @@ x_games <- playoff_games_stats %>%
   select(all_of(game_predictors)) %>%
   as.matrix()
 y_games <- playoff_games_stats$team_a_win
+
+#Split data into training/testing
+train_games <- playoff_games_stats %>%
+  filter(season <= 2019)
+test_games <- playoff_games_stats %>%
+  filter(season >= 2020)
+
+# Training/testing predictor matrix
+x_train_games <- train_games %>%
+  select(all_of(game_predictors)) %>%
+  as.matrix()
+x_test_games <- test_games %>%
+  select(all_of(game_predictors)) %>%
+  as.matrix()
+# Response variables
+y_train_games <- train_games$team_a_win
+y_test_games <- test_games$team_a_win
+
+
+#Create models! Again, start with logistic regression
+logistic_playoffs <- glm(
+  team_a_win ~ .,
+  data = train_games %>%
+    select(team_a_win, all_of(game_predictors)),
+  family = "binomial"
+)
+#This does not preform well at all because there is only 231 observations (playoff games 1999-2019) to train the model on, but 128 predictors. 
+
+# Predict probability of home team winning
+logistic_game_prob <- predict(
+  logistic_playoffs,
+  newdata = test_games,
+  type = "response"
+)
+# Logistic reg. test MSE
+logistic_game_mse <- mean(
+  (y_test_games - logistic_game_prob)^2
+)
+
+#Ridge is going to be super helpful to reduce all of the predictors
+ridge_games <- cv.glmnet(
+  x_train_games,
+  y_train_games,
+  family = "binomial",
+  alpha = 0
+)
+# Predict home-team win probabilities
+ridge_game_prob <- predict(
+  ridge_games,
+  newx = x_test_games,
+  s = "lambda.min",
+  type = "response"
+)
+# Ridge test MSE
+ridge_game_mse <- mean(
+  (y_test_games - as.numeric(ridge_game_prob))^2
+)
+
+#LASSO??
+lasso_games <- cv.glmnet(
+  x_train_games,
+  y_train_games,
+  family = "binomial",
+  alpha = 1
+)
+# Predict home-team win probabilities
+lasso_game_prob <- predict(
+  lasso_games,
+  newx = x_test_games,
+  s = "lambda.min",
+  type = "response"
+)
+# LASSO test MSE ***same as ridge because it did not set any coeffecients to 0
+lasso_game_mse <- mean(
+  (y_test_games - as.numeric(lasso_game_prob))^2
+)
+
+#Random forest?
+rf_games <- randomForest(
+  x = x_train_games,
+  y = as.factor(y_train_games),
+  ntree = 500,
+  importance = TRUE
+)
+# Predict probabilities of home team winning
+rf_game_prob <- predict(
+  rf_games,
+  newdata = x_test_games,
+  type = "prob"
+)[, "1"]
+# RF test MSE
+rf_game_mse <- mean(
+  (y_test_games - rf_game_prob)^2
+)
+
+#NONE of these models are preforming well or helping us predict
+
 
 
 ```
