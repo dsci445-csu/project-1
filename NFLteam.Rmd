@@ -43,6 +43,99 @@ all_predictors <- setdiff(all_predictors, "passing_cpoe")
 #Since I am trying to predict the 2026/27 season (in which we are 12 weeks in), we can only use the first 12 weeks for all of the historical data to build our model.
 
 schedules <- load_schedules(seasons = 1999:2025)
+
+#CALCULATE REMAINING STRENGTH OF SCHEDULES
+calculate_remaining_sos <- function(schedules, cutoff_week = 12) {
+  completed_games <- schedules %>%
+    filter(
+      game_type == "REG",
+      week <= cutoff_week,
+      !is.na(home_score),
+      !is.na(away_score)
+    ) %>%
+    mutate(
+      home_team = recode(home_team,
+                         "STL" = "LA",
+                         "OAK" = "LV",
+                         "SD" = "LAC"),
+      away_team = recode(away_team,
+                         "STL" = "LA",
+                         "OAK" = "LV",
+                         "SD" = "LAC")
+    )
+  team_records <- bind_rows(
+    completed_games %>%
+      transmute(
+        season,
+        team = home_team,
+        result = case_when(
+          home_score > away_score ~ 1,
+          home_score == away_score ~ 0.5,
+          TRUE ~ 0
+        )
+      ),
+    completed_games %>%
+      transmute(
+        season,
+        team = away_team,
+        result = case_when(
+          away_score > home_score ~ 1,
+          away_score == home_score ~ 0.5,
+          TRUE ~ 0
+        )
+      )
+  ) %>%
+    group_by(season, team) %>%
+    summarise(
+      winning_pct = mean(result),
+      .groups = "drop"
+    )
+  remaining_games <- schedules %>%
+    filter(
+      game_type == "REG",
+      week > cutoff_week
+    ) %>%
+    mutate(
+      home_team = recode(home_team,
+                         "STL" = "LA",
+                         "OAK" = "LV",
+                         "SD" = "LAC"),
+      away_team = recode(away_team,
+                         "STL" = "LA",
+                         "OAK" = "LV",
+                         "SD" = "LAC")
+    )
+  remaining_opponents <- bind_rows(
+    remaining_games %>%
+      transmute(
+        season,
+        team = home_team,
+        opponent = away_team
+      ),
+
+    remaining_games %>%
+      transmute(
+        season,
+        team = away_team,
+        opponent = home_team
+      )
+  )
+  remaining_sos <- remaining_opponents %>%
+    left_join(
+      team_records,
+      by = c("season", "opponent" = "team")
+    ) %>%
+    group_by(season, team) %>%
+    summarise(
+      remaining_sos = mean(winning_pct, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  return(remaining_sos)
+}
+
+
+
 playoff_teams <- schedules %>%
   filter(game_type %in% c("WC", "DIV", "CON", "SB")) %>%
   select(season, home_team, away_team) %>%
@@ -91,6 +184,16 @@ team_season_week12_all <- team_stats %>%
   left_join(playoff_teams, by = c("season", "team")) %>%
   mutate(made_playoffs = coalesce(made_playoffs, 0L))
 
+#Add SOS
+historical_sos <- calculate_remaining_sos(schedules)
+team_season_week12_all <- team_season_week12_all %>%
+  left_join(
+    historical_sos,
+    by = c("season", "team")
+  )
+
+model_predictors <- c(all_predictors, "remaining_sos")
+
 train_data_all <- team_season_week12_all %>%
   filter(season >= 1999, season <= 2019)
 
@@ -98,10 +201,10 @@ test_data_all <- team_season_week12_all %>%
   filter(season >= 2020, season <= 2025)
 
 x_train_all <- train_data_all %>%
-  select(all_of(all_predictors)) %>%
+  select(all_of(model_predictors)) %>%
   as.matrix()
 x_test_all <- test_data_all %>%
-  select(all_of(all_predictors)) %>%
+  select(all_of(model_predictors)) %>%
   as.matrix()
 y_train_all <- train_data_all$made_playoffs
 y_test_all <- test_data_all$made_playoffs
@@ -122,6 +225,7 @@ lasso_probability_all <- predict(
 lasso_mse_all <- mean(
   (y_test_all - lasso_probability_all)^2
 )
+lasso_mse_all
 #Lasso logistic regression test mse using all predictors: 0.153458
 
 #Ridge all
@@ -140,6 +244,7 @@ ridge_probability_all <- predict(
 ridge_mse_all <- mean(
   (y_test_all - ridge_probability_all)^2
 )
+ridge_mse_all
 #Ridge logistic regression test mse using all predictors: 0.1532842
 
 
@@ -155,7 +260,7 @@ ridge_mse_all <- mean(
 
 #Train final model on ALL historical data (regular season, first 12 weeks, etc)
 x_final <- team_season_week12_all %>%
-  select(all_of(all_predictors)) %>%
+  select(all_of(model_predictors)) %>%
   as.matrix()
 y_final <- team_season_week12_all$made_playoffs
 
@@ -189,9 +294,25 @@ team_season_week12_2026 <- team_stats_2026 %>%
     )
   )
 
+# CALCULATE 2026 REMAINING SOS
+# Load 2026 schedules
+schedules_2026 <- load_schedules(seasons = 2026)
+# Calculate remaining SOS using games through Week 12
+sos_2026 <- calculate_remaining_sos(
+  schedules_2026,
+  cutoff_week = 12
+)
+# Add SOS to 2026 team data
+team_season_week12_2026 <- team_season_week12_2026 %>%
+  left_join(
+    sos_2026,
+    by = c("season", "team")
+  )
+
+
 #Model input for 2026
 x_2026 <- team_season_week12_2026 %>%
-  select(all_of(all_predictors)) %>%
+  select(all_of(model_predictors)) %>%
   as.matrix()
 
 #Predict 2026 playoff probabilities using final ridge model with select lambda
@@ -211,9 +332,51 @@ team_predictions_2026 <- team_season_week12_2026 %>%
 
 #Final probabilities!
 team_predictions_2026 %>%
-  select(team, playoff_probability) %>%
+  select(team, remaining_sos, playoff_probability) %>%
   print(n = Inf)
 
+```
+
+```{r}
+
+#Playoff probability graph
+library(ggplot2)
+library(scales)
+
+ggplot(
+  team_predictions_2026,
+  aes(
+    x = reorder(team, playoff_probability),
+    y = playoff_probability
+  )
+) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent_format(),
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(
+    title = "Predicted Probability of Making the 2026 NFL Playoffs",
+    subtitle = "Ridge Logistic Regression Model (Including Remaining SOS)",
+    x = "NFL Team",
+    y = "Probability of Making Playoffs"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    plot.subtitle = element_text(size = 9),
+    axis.text.y = element_text(size = 7),
+    axis.text.x = element_text(size = 8),
+    axis.title = element_text(size = 9)
+  )
+
+```
+
+
+```{r}
 #Now, I need to choose the 7 playoff teams from the AFC and 7 from the NFC, with 4 divisional winners and 6 wildcards
 #Add teams conferences (AFC/NFC) and divisions (AFC[N, S, E, W], NFC[N, S, E, W]) to  the 2026 prediction data
 teams <- load_teams()
@@ -276,6 +439,54 @@ predicted_playoff_teams %>%
   print(n = Inf)
 
 ```
+
+```{r}
+
+# GRAPH: PREDICTED 2026 PLAYOFF TEAMS
+
+ggplot(
+  predicted_playoff_teams,
+  aes(
+    x = reorder(team, playoff_probability),
+    y = playoff_probability,
+    fill = playoff_type
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ team_conf, scales = "free_y") +
+  scale_fill_manual(
+    values = c(
+      "Division Winner" = "steelblue",
+      "Wild Card" = "darkorange"
+    )
+  ) +
+  scale_y_continuous(
+    labels = percent_format(),
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(
+    title = "Predicted 2026 NFL Playoff Teams",
+    subtitle = "Ridge Logistic Regression Model with Remaining SOS",
+    x = "NFL Team",
+    y = "Probability of Making Playoffs",
+    fill = "Playoff Position"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 10),
+    axis.text.y = element_text(size = 9),
+    axis.text.x = element_text(size = 8),
+    axis.title = element_text(size = 9),
+    strip.text = element_text(face = "bold", size = 12),
+    legend.position = "bottom"
+  )
+
+```
+
 
 
 ```{r}
@@ -416,6 +627,44 @@ ridge_playoff_results <- test_superbowl %>%
 ridge_playoff_results %>%
   filter(won_superbowl == 1) %>%
   select(season, team, predicted_probability, predicted_rank)
+
+
+#PREDICT 2026
+
+
+# Remove zero-variance predictor from 2026 data
+x_2026_clean <- x_2026[, predictors_clean]
+# Prepare all historical training data
+x_all_superbowl <- superbowl_data %>%
+  select(all_of(predictors_clean)) %>%
+  as.matrix()
+y_all_superbowl <- superbowl_data$won_superbowl
+
+rf_superbowl_final <- randomForest(
+  x = x_all_superbowl,
+  y = as.factor(y_all_superbowl),
+  ntree = 1000,
+  importance = TRUE
+)
+# Predict probabilities for all 2026 teams
+rf_2026_probability <- predict(
+  rf_superbowl_final,
+  newdata = x_2026_clean,
+  type = "prob"
+)[, "1"]
+# Attach probabilities to 2026 team data
+superbowl_2026_predictions <- team_season_week12_all %>%
+  filter(season == 2026) %>%
+  mutate(
+    predicted_probability = rf_2026_probability
+  )
+# Keep ONLY the 14 teams predicted to make the playoffs
+superbowl_2026_predictions <- superbowl_2026_predictions %>%
+  filter(team %in% predicted_playoff_teams$team) %>%
+  arrange(desc(predicted_probability))
+# Display rankings
+superbowl_2026_predictions %>%
+  select(team, predicted_probability)
 
 
 ```
