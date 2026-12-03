@@ -1,70 +1,879 @@
 ---
 title: "Players"
-output: pdf_document
-date: "2026-11-05"
+author: "Cody"
+date: "December 2, 2026"
+output:
+  pdf_document:
+    toc: true
 ---
 
-```{r setup, include=FALSE}
-# install.packages(c("nflreadr", "tidyverse"))
+```{r knitr-options, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(
+  dplyr.summarise.inform = FALSE,
+  tibble.print_max = 10,
+  tibble.print_min = 10
+)
+```
+
+# Project goal
+
+This analysis uses **player-derived statistics only** to investigate whether individual player production and player availability help predict a team's chance of winning the Super Bowl.
+
+Player features are aggregated by team and season so they can later be joined to the separate team-statistics and play-calling datasets created by the other project members. This file does not include team-performance or play-calling variables.
+
+**How the data is organized.** For every season, the file builds a *snapshot* of each team after every regular-season week (season-to-date totals through week 1, week 2, and so on). Two training modes are available:
+
+- `"all_weeks"`: train on the weekly snapshots of every historical season, weeks 1 through `max_train_week` (16 by default).
+- `"single_week"`: train only on the snapshot from the same week as the prediction.
+
+Either way, the 2026 prediction uses only 2026 data through `predict_week` (week 13). If week 13 is not in the data yet, the data through the latest completed week (currently week 12) is used instead. The training weeks and the prediction week are separate settings: the model learns from weeks 1-16 of past seasons, then predicts the 2026 winner from the 2026 snapshot at week 12/13.
+
+The historical outcome is whether a team won its season's Super Bowl. The 2026 outcome is unknown and is what the model predicts.
+
+> **Tip:** lines that start with `# ` followed by a function call (for example `# glimpse(...)`) are optional checks that were commented out to keep the output short. Remove the `# ` to turn them back on.
+
+# 1. Setup and settings
+
+```{r setup}
+# Install these packages once if they are not already installed:
+# install.packages(c("nflreadr", "tidyverse", "tidymodels", "glmnet",
+#                    "ranger", "xgboost"))
+# Optional for faster tuning: install.packages("doParallel")
+
 library(nflreadr)
 library(tidyverse)
 library(tidymodels)
+library(glmnet)
+
+set.seed(445)
+
+# ---- Seasons and prediction week ---------------------------------------
+historical_seasons <- 2009:2025   # defensive player stats start in 2009
+target_season      <- 2026
+predict_week       <- 13          # 2026 week to predict from. If it is not in
+                                  # the data yet, the latest week is used.
+
+# ---- Training data -----------------------------------------------------
+train_mode     <- "all_weeks"     # "all_weeks" or "single_week"
+min_train_week <- 1               # all_weeks only. Raise to ~4 to skip the
+                                  # noisy first few weeks of each season.
+max_train_week <- 16              # all_weeks only. Historical seasons are
+                                  # trained on weeks 1-16. Use Inf for every
+                                  # week. Must be >= the prediction week.
+scale_within_season <- TRUE       # compare each team to the league in the same
+                                  # season and week (forced on in all_weeks)
+
+# ---- Features ----------------------------------------------------------
+use_snap_weights  <- TRUE   # weight injuries by how much the player played
+use_kicking_stats <- FALSE   # add kicker features
+snap_start_season <- 2012   # snap-count data begins in 2012
+
+# ---- Validation and models ---------------------------------------------
+cv_scheme     <- "leave_one_season_out"  # or "5fold" (much faster)
+models_to_run <- c("lasso", "ridge")#, "rf", "xgboost")
+select_by     <- "brier"   # "brier", "median_champion_rank", or "roc_auc"
+tune_size     <- 8         # tuning combinations for rf and xgboost
+use_parallel  <- FALSE    # TRUE uses all but one CPU core
+# -----------------------------------------------------------------------
+
+all_seasons <- c(historical_seasons, target_season)
+
+stopifnot(train_mode %in% c("all_weeks", "single_week"))
+stopifnot(cv_scheme %in% c("leave_one_season_out", "5fold"))
+stopifnot(select_by %in% c("brier", "median_champion_rank", "roc_auc"))
+
+if (use_parallel) {
+  library(doParallel)
+  cl <- parallel::makePSOCKcluster(max(1, parallel::detectCores() - 1))
+  registerDoParallel(cl)
+}
 ```
 
-```{r data, cache = TRUE} 
-seasons <- 2009:2026   # injuries data starts in 2009
+# 2. Load the data
 
-player_stats <- load_player_stats(seasons)   # weekly player stats
-rosters      <- load_rosters(seasons)
-injuries     <- load_injuries(seasons)
+Offense, defense, and kicking player statistics are separate downloads in `nflreadr`. Snap counts and an ID crosswalk are loaded so injuries can be weighted by how much each player actually played.
 
-glimpse(player_stats)
-glimpse(rosters)
-glimpse(injuries)
+The chunk is cached, but the cache refreshes every day (and when the seasons change), so re-knitting after a new week of games picks up new data. Anything optional that fails to download is skipped with a warning instead of stopping the file.
+
+```{r load-data, cache=TRUE, cache.extra=list(Sys.Date(), all_seasons)}
+# Column names changed across nflreadr releases. This makes both versions work.
+standardize_player_cols <- function(df) {
+  if ("recent_team" %in% names(df) && !"team" %in% names(df)) {
+    df <- rename(df, team = recent_team)
+  }
+  if ("interceptions" %in% names(df) && !"passing_interceptions" %in% names(df)) {
+    df <- rename(df, passing_interceptions = interceptions)
+  }
+  df
+}
+
+offense_stats <- load_player_stats(
+  seasons = all_seasons, stat_type = "offense", summary_level = "week"
+) |>
+  standardize_player_cols()
+
+defense_stats <- load_player_stats(
+  seasons = all_seasons, stat_type = "defense", summary_level = "week"
+) |>
+  standardize_player_cols()
+
+player_stats <- bind_rows(offense_stats, defense_stats)
+
+kicking_stats <- NULL
+if (use_kicking_stats) {
+  kicking_stats <- tryCatch(
+    load_player_stats(
+      seasons = all_seasons, stat_type = "kicking", summary_level = "week"
+    ) |>
+      standardize_player_cols(),
+    error = function(e) {
+      warning("Kicking stats could not be loaded; continuing without them.")
+      NULL
+    }
+  )
+}
+
+injuries <- load_injuries(all_seasons)
+
+# Snap-weighted injuries: for each player, the average share of team snaps
+# they played in earlier games that season. A starter being out then counts
+# for much more than a backup being out.
+snap_weights <- NULL
+if (use_snap_weights) {
+  snap_weights <- tryCatch({
+    id_map <- load_ff_playerids() |>
+      select(gsis_id, pfr_id) |>
+      filter(!is.na(gsis_id), !is.na(pfr_id)) |>
+      distinct(pfr_id, .keep_all = TRUE)
+
+    snaps <- load_snap_counts(
+      seasons = all_seasons[all_seasons >= snap_start_season]
+    ) |>
+      filter(game_type == "REG") |>
+      mutate(snap_pct = pmax(offense_pct, defense_pct, na.rm = TRUE))
+
+    # Guard in case the percentages come back as 0-100 instead of 0-1.
+    if (max(snaps$snap_pct, na.rm = TRUE) > 1.5) {
+      snaps <- mutate(snaps, snap_pct = snap_pct / 100)
+    }
+
+    snaps |>
+      left_join(id_map, by = c("pfr_player_id" = "pfr_id")) |>
+      filter(!is.na(gsis_id)) |>
+      arrange(season, gsis_id, week) |>
+      group_by(season, gsis_id) |>
+      mutate(snap_avg_to_date = cummean(replace_na(snap_pct, 0))) |>
+      ungroup() |>
+      select(season, gsis_id, snap_week = week, snap_avg_to_date)
+  }, error = function(e) {
+    warning("Snap counts or the ID crosswalk could not be loaded; ",
+            "injuries will not be snap-weighted.")
+    NULL
+  })
+}
+
+# Optional: look at the raw columns (very long output).
+# glimpse(player_stats)
+# glimpse(injuries)
+
+latest_week <- offense_stats |>
+  filter(season == target_season, season_type == "REG") |>
+  pull(week)
+
+if (length(latest_week) == 0) {
+  stop("No 2026 regular-season player statistics were returned.")
+}
+
+latest_week <- max(latest_week, na.rm = TRUE)
+
+# The min() protects against asking for a week that has not been played yet.
+week_used <- min(predict_week, latest_week)
+
+cat("Latest week in the data:", latest_week, "\n")
+cat("Predicting from the snapshot through week", week_used)
+if (week_used < predict_week) {
+  cat(" (week", predict_week, "is not available yet)")
+}
+cat("\n")
 ```
 
-```{r}
+# 3. Build weekly team snapshots
 
-stat_cols <- c("attempts", "sacks_suffered", "passing_epa",
-               "carries", "rushing_yards", "rushing_epa",
-               "targets", "receptions", "receiving_yards", "receiving_epa",
-               "def_sacks", "def_qb_hits", "def_tackles_for_loss",
-               "def_interceptions", "def_pass_defended", "def_fumbles_forced",
-               "def_tackles_solo", "penalties", "fumbles_lost_total",
-               "fg_made", "fg_att")
+Each position group only gets the statistics that make sense for it (QBs get passing stats, DL / LB / DB get defensive stats, and so on). Weekly totals are summed by team, then accumulated through the season, so each row is "this team's season-to-date totals after week *w*". Bye weeks simply add zero.
 
+```{r weekly-snapshots}
 ps <- player_stats |>
-  filter(season_type == "REG") |>
+  filter(season_type == "REG", season %in% all_seasons) |>
   mutate(team = clean_team_abbrs(team))
 
-pos_week <- ps |>
-  filter(position_group %in% c("QB", "RB", "WR", "TE", "OL", "DL", "LB", "DB", "SPEC")) |>
-  group_by(season, week, team, position_group) |>
-  summarise(across(all_of(stat_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop") |>
-  pivot_wider(names_from = position_group,
-              values_from = all_of(stat_cols),
-              names_glue = "{position_group}_{.value}",
-              values_fill = 0) |>
-  select(where(~ !is.numeric(.x) || sd(.x, na.rm = TRUE) > 0))
+receiving_cols <- c("targets", "receptions", "receiving_yards", "receiving_tds",
+                    "receiving_epa", "receiving_first_downs",
+                    "receiving_air_yards", "receiving_yac",
+                    "receiving_fumbles_lost")
 
-inj_pos <- injuries |>
-  filter(game_type == "REG") |>
-  mutate(team = clean_team_abbrs(team),
-         out = report_status %in% c("Out", "Doubtful"),
-         position_group = case_when(
-           position == "QB" ~ "QB",
-           position %in% c("RB", "FB") ~ "RB",
-           position == "WR" ~ "WR",
-           position == "TE" ~ "TE",
-           position %in% c("T", "G", "C", "OT", "OG", "OL") ~ "OL",
-           position %in% c("DE", "DT", "NT", "DL") ~ "DL",
-           position %in% c("LB", "ILB", "OLB", "MLB") ~ "LB",
-           position %in% c("CB", "S", "FS", "SS", "DB") ~ "DB",
-           TRUE ~ "SPEC")) |>
-  filter(out) |>
-  count(season, week, team, position_group, name = "n") |>
-  pivot_wider(names_from = position_group, values_from = n,
-              names_prefix = "out_", values_fill = 0)
+defense_cols <- c("def_sacks", "def_qb_hits", "def_tackles_for_loss",
+                  "def_interceptions", "def_pass_defended",
+                  "def_fumbles_forced", "def_tackles_solo", "def_tds")
+
+pos_stats <- list(
+  QB = c("completions", "attempts", "passing_yards", "passing_tds",
+         "passing_interceptions", "passing_epa", "sacks_suffered",
+         "sack_yards_lost", "sack_fumbles_lost", "passing_first_downs",
+         "passing_air_yards", "passing_yac"),
+  RB = c("carries", "rushing_yards", "rushing_tds", "rushing_epa",
+         "rushing_first_downs", "rushing_fumbles_lost",
+         "targets", "receptions", "receiving_yards"),
+  WR = receiving_cols,
+  TE = receiving_cols,
+  DL = defense_cols,
+  LB = defense_cols,
+  DB = defense_cols
+)
+
+kick_cols <- c("fg_made", "fg_att", "pat_made", "pat_att")
+
+# Sum one position group's stats by team-week. Columns become e.g.
+# QB_passing_yards or DL_def_sacks. Statistics missing from the downloaded
+# data are skipped.
+weekly_group <- function(df, prefix, cols) {
+  cols <- intersect(cols, names(df))
+  df |>
+    group_by(season, team, week) |>
+    summarise(
+      across(all_of(cols), ~ sum(.x, na.rm = TRUE),
+             .names = paste0(prefix, "_{.col}")),
+      .groups = "drop"
+    )
+}
+
+weekly_tables <- imap(pos_stats, function(cols, pos) {
+  ps |>
+    filter(position_group == pos) |>
+    weekly_group(pos, cols)
+})
+
+if (!is.null(kicking_stats)) {
+  kick <- kicking_stats
+  if ("season_type" %in% names(kick)) kick <- filter(kick, season_type == "REG")
+  weekly_tables$K <- kick |>
+    filter(season %in% all_seasons) |>
+    mutate(team = clean_team_abbrs(team)) |>
+    weekly_group("K", kick_cols)
+}
+
+weekly_stats <- reduce(weekly_tables, full_join,
+                       by = c("season", "team", "week"))
+
+if (!any(str_detect(names(weekly_stats), "^(DL|LB|DB)_"))) {
+  warning("No defensive columns were found. Check names(player_stats).")
+}
+
+# One row for every team and every week of its season (so bye weeks exist).
+season_weeks <- ps |>
+  group_by(season) |>
+  summarise(max_week = max(week), .groups = "drop")
+
+team_week_grid <- ps |>
+  distinct(season, team) |>
+  left_join(season_weeks, by = "season") |>
+  mutate(week = map(max_week, seq_len)) |>
+  unnest(week) |>
+  select(season, team, week)
+
+stat_names <- setdiff(names(weekly_stats), c("season", "team", "week"))
+
+cum_stats <- team_week_grid |>
+  left_join(weekly_stats, by = c("season", "team", "week")) |>
+  arrange(season, team, week) |>
+  group_by(season, team) |>
+  mutate(across(all_of(stat_names), ~ cumsum(replace_na(.x, 0)))) |>
+  ungroup() |>
+  rename(snapshot_week = week)
+
+cat("Team-week snapshots:", nrow(cum_stats),
+    "| season-to-date stat columns:", length(stat_names), "\n")
+
+# Optional checks (long output):
+# glimpse(cum_stats)
+# summary(cum_stats)
 ```
 
+# 4. Create player efficiency features
 
+In addition to totals, the model uses efficiency measures. They are calculated from each position group's combined season-to-date totals, not by averaging individual players' percentages.
+
+Several of these double as stand-ins for groups the player data covers poorly: the QB sack rate reflects offensive-line pass protection, and the kicker rates cover special teams.
+
+```{r efficiency-features}
+# Use a column if it exists; otherwise return zero.
+get_stat <- function(data, column) {
+  if (column %in% names(data)) data[[column]] else rep(0, nrow(data))
+}
+
+# numerator / denominator, never dividing by zero.
+ratio <- function(data, num, den) {
+  get_stat(data, num) / pmax(get_stat(data, den), 1)
+}
+
+add_efficiency <- function(d) {
+  dropbacks <- get_stat(d, "QB_attempts") + get_stat(d, "QB_sacks_suffered")
+
+  d |>
+    mutate(
+      # Quarterbacks
+      QB_completion_pct        = ratio(d, "QB_completions", "QB_attempts"),
+      QB_yards_per_attempt     = ratio(d, "QB_passing_yards", "QB_attempts"),
+      QB_td_rate               = ratio(d, "QB_passing_tds", "QB_attempts"),
+      QB_int_rate              = ratio(d, "QB_passing_interceptions", "QB_attempts"),
+      QB_epa_per_dropback      = get_stat(d, "QB_passing_epa") / pmax(dropbacks, 1),
+      QB_sack_rate             = get_stat(d, "QB_sacks_suffered") / pmax(dropbacks, 1),
+      QB_first_down_rate       = ratio(d, "QB_passing_first_downs", "QB_attempts"),
+      QB_air_yards_per_attempt = ratio(d, "QB_passing_air_yards", "QB_attempts"),
+
+      # Running backs
+      RB_yards_per_carry       = ratio(d, "RB_rushing_yards", "RB_carries"),
+      RB_first_down_rate       = ratio(d, "RB_rushing_first_downs", "RB_carries"),
+
+      # Receivers
+      WR_catch_rate            = ratio(d, "WR_receptions", "WR_targets"),
+      WR_yards_per_reception   = ratio(d, "WR_receiving_yards", "WR_receptions"),
+      WR_air_yards_per_target  = ratio(d, "WR_receiving_air_yards", "WR_targets"),
+      TE_catch_rate            = ratio(d, "TE_receptions", "TE_targets"),
+      TE_yards_per_reception   = ratio(d, "TE_receiving_yards", "TE_receptions"),
+
+      # Kickers (columns are constant zero, and dropped later, if no kicking data)
+      K_fg_pct                 = ratio(d, "K_fg_made", "K_fg_att"),
+      K_pat_pct                = ratio(d, "K_pat_made", "K_pat_att")
+    )
+}
+
+pos_season <- add_efficiency(cum_stats)
+
+# Optional check (long output):
+# summary(pos_season)
+```
+
+# 5. Create player availability features
+
+The injury data counts players listed as **Out** or **Doubtful**. A player is counted at most once per team per week.
+
+For each snapshot the file records both the **season-to-date** picture and the **current week**, because "who is hurt right now" matters more than the season average when predicting from week 13.
+
+- **Unweighted counts.** Every unavailable player counts as 1.
+- **Snap-weighted counts.** Each unavailable player counts as the share of team snaps they played in earlier games that season (a starter is close to 1, a backup close to 0). Seasons before `snap_start_season` have no snap data, so these features are zero there and become neutral after scaling within season.
+- **Starting QB out.** A QB with an average snap share of at least 0.5 listed Out or Doubtful.
+
+```{r injury-features}
+injury_rows <- injuries |>
+  filter(
+    game_type == "REG",
+    season %in% all_seasons,
+    report_status %in% c("Out", "Doubtful")
+  ) |>
+  mutate(team = clean_team_abbrs(team)) |>
+  filter(!is.na(gsis_id)) |>
+  distinct(season, week, team, gsis_id, .keep_all = TRUE)
+
+if (!"position" %in% names(injury_rows)) injury_rows$position <- NA_character_
+
+if (!is.null(snap_weights)) {
+  # For each injury-report row, use the player's most recent earlier game.
+  injury_rows <- injury_rows |>
+    left_join(
+      snap_weights,
+      by = join_by(season, gsis_id, closest(week > snap_week))
+    ) |>
+    mutate(weight = if_else(
+      season < snap_start_season,
+      NA_real_,
+      replace_na(snap_avg_to_date, 0)
+    ))
+} else {
+  injury_rows$weight <- NA_real_
+}
+
+injury_weekly <- injury_rows |>
+  group_by(season, team, week) |>
+  summarise(
+    unavailable_players  = n(),
+    weighted_unavailable = sum(weight, na.rm = TRUE),
+    qb_out = as.integer(any(position == "QB" & !is.na(weight) & weight >= 0.5,
+                            na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+injury_features <- team_week_grid |>
+  left_join(injury_weekly, by = c("season", "team", "week")) |>
+  mutate(across(
+    c(unavailable_players, weighted_unavailable, qb_out),
+    ~ replace_na(.x, 0)
+  )) |>
+  arrange(season, team, week) |>
+  group_by(season, team) |>
+  mutate(
+    # Current week
+    current_unavailable_players  = unavailable_players,
+    current_weighted_unavailable = weighted_unavailable,
+    qb_out_now                   = qb_out,
+    # Season to date
+    unavailable_player_weeks   = cumsum(unavailable_players),
+    avg_unavailable_players    = unavailable_player_weeks / week,
+    max_unavailable_players    = cummax(unavailable_players),
+    weighted_unavailable_weeks = cumsum(weighted_unavailable),
+    avg_weighted_unavailable   = weighted_unavailable_weeks / week,
+    qb_out_weeks               = cumsum(qb_out)
+  ) |>
+  ungroup() |>
+  select(
+    season, team, snapshot_week = week,
+    current_unavailable_players, current_weighted_unavailable, qb_out_now,
+    unavailable_player_weeks, avg_unavailable_players, max_unavailable_players,
+    weighted_unavailable_weeks, avg_weighted_unavailable, qb_out_weeks
+  )
+
+player_data <- pos_season |>
+  left_join(injury_features, by = c("season", "team", "snapshot_week"))
+
+# Optional check (long output):
+# glimpse(player_data)
+```
+
+# 6. Add the historical Super Bowl outcome
+
+The outcome is `yes` if the team won that season's Super Bowl and `no` otherwise. Every weekly snapshot of a season gets the same label, so the champion's snapshots from week 1 through the end of the season are all `yes`. The 2026 season has no label because it is the season being predicted.
+
+```{r add-outcome}
+champions <- load_schedules(historical_seasons) |>
+  filter(game_type == "SB", !is.na(home_score), !is.na(away_score)) |>
+  mutate(
+    champion = if_else(home_score > away_score, home_team, away_team),
+    champion = clean_team_abbrs(champion)
+  ) |>
+  select(season, champion) |>
+  distinct(season, .keep_all = TRUE)
+
+player_data <- player_data |>
+  left_join(champions, by = "season") |>
+  mutate(
+    champion = case_when(
+      season == target_season ~ NA_character_,
+      team == champion        ~ "yes",
+      TRUE                    ~ "no"
+    ),
+    champion = factor(champion, levels = c("yes", "no"))
+  )
+
+# Quick check: every historical season should have exactly one champion
+# in its week-1 snapshot. If this fails, a team abbreviation did not match.
+champion_check <- player_data |>
+  filter(season %in% historical_seasons, snapshot_week == 1) |>
+  group_by(season) |>
+  summarise(n_champion = sum(champion == "yes", na.rm = TRUE))
+
+stopifnot(all(champion_check$n_champion == 1))
+```
+
+# 7. Prepare the modeling data
+
+The model uses only player-derived predictors. `season`, `team`, and `snapshot_week` identify observations and are not used as predictors.
+
+**Scaling within season and week.** League-wide totals change a lot over the years, and season-to-date totals also grow every week. When `scale_within_season = TRUE`, every predictor is converted to a z-score relative to the other teams in the *same season at the same week*. The model then learns "better than the rest of the league at this point of the season", which also makes a week-3 snapshot and a week-13 snapshot comparable. This is forced on in `"all_weeks"` mode.
+
+```{r modeling-data}
+if (train_mode == "all_weeks" && !scale_within_season) {
+  message("train_mode = 'all_weeks' needs scaling within season and week; ",
+          "turning scale_within_season on.")
+  scale_within_season <- TRUE
+}
+
+numeric_cols <- player_data |>
+  select(where(is.numeric)) |>
+  names() |>
+  setdiff(c("season", "snapshot_week"))
+
+z_within <- function(x) {
+  s <- sd(x, na.rm = TRUE)
+  if (is.na(s) || s == 0) rep(0, length(x)) else (x - mean(x, na.rm = TRUE)) / s
+}
+
+if (scale_within_season) {
+  player_data <- player_data |>
+    mutate(across(all_of(numeric_cols), z_within),
+           .by = c(season, snapshot_week))
+}
+
+train_data <- player_data |>
+  filter(season %in% historical_seasons, !is.na(champion)) |>
+  filter(
+    if (train_mode == "all_weeks") {
+      snapshot_week >= min_train_week & snapshot_week <= max_train_week
+    } else {
+      snapshot_week == week_used
+    }
+  )
+
+current_data <- player_data |>
+  filter(season == target_season, snapshot_week == week_used)
+
+# The model is scored at the prediction week, so that week must be among
+# the training weeks (min_train_week to max_train_week).
+if (!week_used %in% train_data$snapshot_week) {
+  stop("Prediction week ", week_used, " is outside the training weeks ",
+       min_train_week, "-", max_train_week, ". Adjust max_train_week.")
+}
+
+# Numeric predictors only, shared by historical and current data.
+player_predictors <- train_data |>
+  select(where(is.numeric)) |>
+  names() |>
+  setdiff(c("season", "snapshot_week"))
+
+player_predictors <- player_predictors[
+  map_lgl(train_data[player_predictors], ~ !all(is.na(.x)))
+]
+player_predictors <- intersect(player_predictors, names(current_data))
+
+train_data <- train_data |>
+  select(season, team, snapshot_week, champion, all_of(player_predictors))
+
+current_data <- current_data |>
+  select(season, team, snapshot_week, all_of(player_predictors))
+
+cat("Training mode:", train_mode,
+    "| training rows:", nrow(train_data),
+    "| 2026 teams to predict:", nrow(current_data),
+    "| predictors:", length(player_predictors), "\n")
+
+# Positive rows are repeated snapshots of the same 17 champions.
+count(train_data, champion)
+```
+
+# 8. Cross-validation and model recipe
+
+Cross-validation keeps every snapshot from the same season together. This is essential: if week 5 of a season were in training and week 12 of that same season in testing, the model would have already seen that champion.
+
+With `"leave_one_season_out"`, each fold holds out one entire season and trains on all the others. That uses the little data there is as well as possible, and each held-out season has exactly one champion to rank.
+
+`step_zv()` runs first so zero-variance columns are removed before normalizing (normalizing a constant column creates `NaN`).
+
+```{r cross-validation}
+set.seed(445)
+
+n_seasons <- n_distinct(train_data$season)
+
+folds <- group_vfold_cv(
+  train_data,
+  group = season,
+  v = if (cv_scheme == "leave_one_season_out") n_seasons else 5
+)
+
+model_recipe <- recipe(champion ~ ., data = train_data) |>
+  update_role(season, team, snapshot_week, new_role = "id") |>
+  step_zv(all_predictors()) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+cat("Cross-validation folds:", nrow(folds), "\n")
+```
+
+# 9. Tune the models
+
+Four model types are available through `models_to_run`:
+
+- **LASSO**: logistic regression that shrinks some coefficients to exactly zero, which selects a smaller set of player statistics.
+- **Ridge**: logistic regression that keeps every predictor but shrinks coefficients, which helps when many statistics are correlated.
+- **Random forest** (`ranger`): can pick up interactions, such as a strong QB paired with a strong pass rush.
+- **XGBoost**: boosted trees that also capture interactions and non-linear effects.
+
+Runtime grows with `"all_weeks"` mode, leave-one-season-out folds, and the tree models. For a quick test, use `cv_scheme <- "5fold"`, `train_mode <- "single_week"`, or `models_to_run <- c("lasso", "ridge")`.
+
+```{r tune-models}
+model_defs <- list(
+  lasso = list(
+    spec = logistic_reg(penalty = tune(), mixture = 1) |>
+      set_engine("glmnet") |>
+      set_mode("classification"),
+    grid = grid_regular(penalty(range = c(-4, 0)), levels = 25)
+  ),
+  ridge = list(
+    spec = logistic_reg(penalty = tune(), mixture = 0) |>
+      set_engine("glmnet") |>
+      set_mode("classification"),
+    grid = grid_regular(penalty(range = c(-4, 0)), levels = 25)
+  ),
+  rf = list(
+    spec = rand_forest(mtry = tune(), min_n = tune(), trees = 300) |>
+      set_engine("ranger", importance = "impurity") |>
+      set_mode("classification"),
+    grid = grid_space_filling(
+      mtry(range = c(4, 20)),
+      min_n(range = c(5, 40)),
+      size = tune_size
+    )
+  ),
+  xgboost = list(
+    spec = boost_tree(trees = tune(), tree_depth = tune(), learn_rate = tune()) |>
+      set_engine("xgboost") |>
+      set_mode("classification"),
+    grid = grid_space_filling(
+      trees(range = c(100, 400)),
+      tree_depth(range = c(2, 5)),
+      learn_rate(range = c(-2.5, -1)),
+      size = tune_size
+    )
+  )
+)
+
+stopifnot(all(models_to_run %in% names(model_defs)))
+
+tune_one <- function(def) {
+  wf <- workflow() |>
+    add_recipe(model_recipe) |>
+    add_model(def$spec)
+
+  res <- tune_grid(
+    wf,
+    resamples = folds,
+    grid = def$grid,
+    metrics = metric_set(roc_auc, pr_auc),
+    control = control_grid(save_pred = TRUE, parallel_over = "everything")
+  )
+
+  list(workflow = wf, results = res, best = select_best(res, metric = "roc_auc"))
+}
+
+set.seed(445)
+fitted_models <- map(model_defs[models_to_run], tune_one)
+
+if (use_parallel) parallel::stopCluster(cl)
+
+# Best settings for each model.
+map(fitted_models, "best") |> list_rbind(names_to = "model")
+
+# Optional: every tuning result (long output).
+# map(fitted_models, ~ collect_metrics(.x$results))
+```
+
+# 10. Compare the models
+ 
+Each model is scored on the **out-of-fold predictions at the prediction week** (`week_used`), where every season was predicted by a model that never saw that season. Within each season the predictions are rescaled to sum to 1, so they behave like win probabilities.
+
+- **median_champion_rank / champion_in_top5**: where the real champion ranked among the 32 teams (1 = the model's top pick). Lower rank and more top-5 finishes are better.
+- **brier**: mean squared error of the win probabilities (lower is better). **brier_naive** is the score of guessing 1/32 for every team, and **brier_skill** is the improvement over that (positive means better than guessing, 0 means no better than guessing).
+- **champ_log_loss**: the average of -log(probability given to the real champion). Guessing 1/32 gives about 3.47, so lower is better.
+- **roc_auc / pr_auc**: the tuning metrics, computed over all training snapshots.
+
+With only 17 champions, treat every comparison as exploratory.
+
+```{r compare-models}
+oof_predictions <- function(m) {
+  collect_predictions(m$results, parameters = m$best) |>
+    mutate(
+      season = train_data$season[.row],
+      team = train_data$team[.row],
+      snapshot_week = train_data$snapshot_week[.row]
+    ) |>
+    filter(snapshot_week == week_used) |>
+    group_by(season) |>
+    mutate(
+      prob = .pred_yes / sum(.pred_yes),
+      rank = rank(-.pred_yes, ties.method = "min")
+    ) |>
+    ungroup() |>
+    mutate(outcome = as.integer(champion == "yes"))
+}
+
+summarize_model <- function(name, m) {
+  oof <- oof_predictions(m)
+  champ <- filter(oof, outcome == 1)
+
+  naive_prob <- 1 / ave(oof$outcome, oof$season, FUN = length)
+  brier <- mean((oof$prob - oof$outcome)^2)
+  brier_naive <- mean((naive_prob - oof$outcome)^2)
+
+  tibble(
+    model = name,
+    median_champion_rank = median(champ$rank),
+    champion_in_top5 = sum(champ$rank <= 5),
+    seasons = nrow(champ),
+    brier = brier,
+    brier_naive = brier_naive,
+    brier_skill = 1 - brier / brier_naive,
+    champ_log_loss = mean(-log(pmax(champ$prob, 1e-6))),
+    roc_auc = show_best(m$results, metric = "roc_auc", n = 1)$mean,
+    pr_auc = show_best(m$results, metric = "pr_auc", n = 1)$mean
+  )
+}
+
+model_comparison <- imap(fitted_models, \(m, nm) summarize_model(nm, m)) |>
+  list_rbind()
+
+chosen_row <- if (select_by == "roc_auc") {
+  which.max(model_comparison$roc_auc)
+} else {
+  which.min(model_comparison[[select_by]])
+}
+
+selected_model <- model_comparison$model[chosen_row]
+
+model_comparison
+cat("Selected model (by", select_by, "):", selected_model, "\n")
+```
+
+## Calibration of the selected model
+
+A calibrated model's predicted probabilities match how often teams actually win. Each point is a group of team-seasons with similar predicted probability. Points near the dashed line mean the probabilities are trustworthy. Point size shows how many team-seasons are in the group.
+
+Since there is only one champion per season, the observed rates are noisy, especially in the highest-probability group.
+
+```{r calibration}
+oof_selected <- oof_predictions(fitted_models[[selected_model]])
+
+calibration_table <- oof_selected |>
+  mutate(bin = cut(
+    prob,
+    breaks = c(0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.15, 1),
+    include.lowest = TRUE
+  )) |>
+  group_by(bin) |>
+  summarise(
+    n = n(),
+    champions = sum(outcome),
+    predicted = mean(prob),
+    observed = mean(outcome),
+    .groups = "drop"
+  )
+
+calibration_table
+
+ggplot(calibration_table, aes(x = predicted, y = observed)) +
+  geom_abline(linetype = "dashed") +
+  geom_point(aes(size = n)) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = paste("Calibration:", selected_model),
+    subtitle = paste("Out-of-fold predictions at week", week_used),
+    x = "Predicted championship probability",
+    y = "Observed championship rate"
+  ) +
+  theme_minimal()
+```
+
+# 11. Fit the selected player-only model
+
+The selected model is refit on all training rows using its best settings.
+
+```{r select-model}
+final_workflow <- finalize_workflow(
+  fitted_models[[selected_model]]$workflow,
+  fitted_models[[selected_model]]$best
+)
+
+final_fit <- fit(final_workflow, data = train_data)
+```
+
+## Which player statistics matter most?
+
+For LASSO and Ridge, the bars are standardized coefficients: positive values push a team toward a higher championship score and negative values push it lower (LASSO drops statistics with a zero coefficient). For the tree models, the bars show overall importance, which does not have a direction.
+
+```{r importance}
+engine_fit <- extract_fit_engine(final_fit)
+
+importance_tbl <- switch(
+  selected_model,
+  lasso = ,
+  ridge = tidy(extract_fit_parsnip(final_fit)) |>
+    filter(term != "(Intercept)", estimate != 0) |>
+    transmute(term, value = estimate),
+  rf = tibble(
+    term = names(engine_fit$variable.importance),
+    value = as.numeric(engine_fit$variable.importance)
+  ),
+  xgboost = xgboost::xgb.importance(model = engine_fit) |>
+    as_tibble() |>
+    transmute(term = Feature, value = Gain)
+)
+
+axis_label <- if (selected_model %in% c("lasso", "ridge")) {
+  "Standardized coefficient"
+} else {
+  "Importance"
+}
+
+importance_tbl |>
+  slice_max(abs(value), n = 15) |>
+  mutate(term = fct_reorder(term, value)) |>
+  ggplot(aes(x = term, y = value)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = paste("Top player statistics (", selected_model, ")", sep = ""),
+    x = NULL,
+    y = axis_label
+  )
+```
+
+# 12. Predict the 2026 season
+
+The model produces a score for each team from the player-derived variables in the week `week_used` snapshot. Scores are rescaled so they sum to 100% across the 32 teams, the same way the out-of-fold predictions were scored in section 10. They are normalized model-implied probabilities, not betting odds.
+
+```{r predictions}
+if (nrow(current_data) == 0) stop("No current-season team data is available.")
+
+super_bowl_predictions <- predict(final_fit, new_data = current_data, type = "prob") |>
+  bind_cols(current_data |> select(season, team, snapshot_week)) |>
+  mutate(
+    win_probability = .pred_yes / sum(.pred_yes),
+    win_percentage = 100 * win_probability
+  ) |>
+  arrange(desc(win_percentage)) |>
+  select(team, snapshot_week, win_probability, win_percentage)
+
+stopifnot(abs(sum(super_bowl_predictions$win_percentage) - 100) < 1e-6)
+
+write_csv(
+  super_bowl_predictions,
+  paste0("player_only_super_bowl_predictions_2026_week", week_used, ".csv")
+)
+
+# Top 10 only. Use print(super_bowl_predictions, n = Inf) for all 32.
+head(super_bowl_predictions, 10)
+```
+
+# 13. View the player-only predictions
+
+```{r prediction-plot}
+super_bowl_predictions |>
+  slice_max(win_percentage, n = 15) |>
+  mutate(team = fct_reorder(team, win_percentage)) |>
+  ggplot(aes(x = team, y = win_percentage)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Player-Only Super Bowl LXI Predictions (Top 15)",
+    subtitle = paste0("Selected model: ", selected_model,
+                      " | training: ", train_mode,
+                      " | data through week ", week_used),
+    x = "Team",
+    y = "Normalized championship probability (%)"
+  ) 
+```
+
+# 14. Interpretation and limitations
+
+This analysis estimates championship probabilities using player production and player-availability information only. It does not include overall team performance or play-calling statistics, which are being analyzed by other project members.
+
+Player statistics are aggregated by position group and team, so the model evaluates the combined production of each position group rather than the effect of any individual player.
+
+Limitations:
+
+1. There are only 17 historical champions. In `"all_weeks"` mode each champion contributes many weekly snapshots, but they are highly correlated copies of the same team-season, so this does not add 17-fold more information. Leave-one-season-out validation is what keeps the evaluation honest.
+2. Position-group totals are affected by playing time, injuries, and roster depth.
+3. Injury reports do not measure games missed. Snap weights improve this, but they need a gsis-to-pfr ID match, only exist from 2012 on, and treat a player with no earlier games that season as having zero weight.
+4. Offensive-line and special-teams coverage is thin: the sack rate is a proxy for line play, and the kicker features come from a single position.
+5. If week 13 has not been played yet, the prediction uses the latest completed week and the output says so.
+6. The percentages are relative model scores converted to sum to 100%. Use the calibration plot and Brier skill score to judge how far to trust them.
+
+The final group model can combine these player-derived variables with the team-statistics and play-calling variables, then fit and validate one overall model for Super Bowl LXI.
