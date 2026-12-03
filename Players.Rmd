@@ -16,13 +16,7 @@ options(
 )
 ```
 
-# Project goal
-
-This analysis uses **player-derived statistics only** to investigate whether individual player production and player availability help predict a team's chance of winning the Super Bowl.
-
-Player features are aggregated by team and season so they can later be joined to the separate team-statistics and play-calling datasets created by the other project members. This file does not include team-performance or play-calling variables.
-
-**How the data is organized.** For every season, the file builds a *snapshot* of each team after every regular-season week (season-to-date totals through week 1, week 2, and so on). Two training modes are available:
+# Project goa
 
 - `"all_weeks"`: train on the weekly snapshots of every historical season, weeks 1 through `max_train_week` (16 by default).
 - `"single_week"`: train only on the snapshot from the same week as the prediction.
@@ -31,7 +25,6 @@ Either way, the 2026 prediction uses only 2026 data through `predict_week` (week
 
 The historical outcome is whether a team won its season's Super Bowl. The 2026 outcome is unknown and is what the model predicts.
 
-> **Tip:** lines that start with `# ` followed by a function call (for example `# glimpse(...)`) are optional checks that were commented out to keep the output short. Remove the `# ` to turn them back on.
 
 # 1. Setup and settings
 
@@ -68,10 +61,10 @@ scale_within_season <- TRUE       # compare each team to the league in the same
 use_snap_weights  <- TRUE   # weight injuries by how much the player played
 use_kicking_stats <- FALSE   # add kicker features
 snap_start_season <- 2012   # snap-count data begins in 2012
-
+a
 # ---- Validation and models ---------------------------------------------
 cv_scheme     <- "leave_one_season_out"  # or "5fold" (much faster)
-models_to_run <- c("lasso", "ridge")#, "rf", "xgboost")
+models_to_run <- c("lasso", "ridge", "rf", "xgboost")
 select_by     <- "brier"   # "brier", "median_champion_rank", or "roc_auc"
 tune_size     <- 8         # tuning combinations for rf and xgboost
 use_parallel  <- FALSE    # TRUE uses all but one CPU core
@@ -876,4 +869,3 @@ Limitations:
 5. If week 13 has not been played yet, the prediction uses the latest completed week and the output says so.
 6. The percentages are relative model scores converted to sum to 100%. Use the calibration plot and Brier skill score to judge how far to trust them.
 
-The final group model can combine these player-derived variables with the team-statistics and play-calling variables, then fit and validate one overall model for Super Bowl LXI.
