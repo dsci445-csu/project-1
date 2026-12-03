@@ -1,5 +1,36 @@
 ---
 title: "Final Paper"
-output: html_document
+output: pdf_document
 ---
+
+# Predicting the 2026 Super Bowl Champion Using NFL Statistics
+
+## Introduction
+
+## Will's Section: Plays
+
+## Shilah's Section: Teams
+
+### Data Collection
+
+[Explain the data used in the analysis.]
+
+### Methodology
+
+[Explain the statistical methods and models used.]
+
+### Results
+
+[Present findings, tables, and visualizations.]
+
+## Cody's Section: Players
+
+
+## Model Comparison
+
+[Compare the performance of the models using appropriate evaluation metrics.]
+
+## Conclusion
+
+[Summarize the findings, limitations, and potential improvements.]
 

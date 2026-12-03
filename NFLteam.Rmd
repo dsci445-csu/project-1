@@ -490,7 +490,6 @@ ggplot(
 
 
 ```{r}
-
 #STEP 3: CREATE A MODEL THAT PREDICTS THE WINNER OF EACH PLAYOFF MATCH
 
 #I am going to group by season and team, and estimate probability of playoff teams winning superbowl, rather than estimating each matchup. similar to step one, but just with a different response variable.
@@ -530,29 +529,33 @@ superbowl_data <- team_season_week12_all %>%
 # Split data
 train_superbowl <- superbowl_data %>%
   filter(season >= 1999, season <= 2019)
-
 test_superbowl <- superbowl_data %>%
   filter(season >= 2020, season <= 2025)
 
-# Remove zero-variance predictors
-predictors_clean <- setdiff(all_predictors, zero_variance)
+# Identify zero-variance predictors
+predictor_sd <- apply(train_superbowl %>%select(all_of(model_predictors)),2,sd,na.rm = TRUE)
+zero_variance <- names(predictor_sd[predictor_sd == 0])
+predictors_clean <- setdiff(model_predictors, zero_variance)
+
 # Build predictor matrices
 x_train_superbowl <- train_superbowl %>%
   select(all_of(predictors_clean)) %>%
   as.matrix()
-
 x_test_superbowl <- test_superbowl %>%
   select(all_of(predictors_clean)) %>%
   as.matrix()
+
 # Response variables
 y_train_superbowl <- train_superbowl$won_superbowl
 y_test_superbowl <- test_superbowl$won_superbowl
 
+```
 
 
+```{r}
 #Random forest
+
 library(randomForest)
-#Fit
 rf_superbowl <- randomForest(
   x = x_train_superbowl,
   y = as.factor(y_train_superbowl),
@@ -571,30 +574,6 @@ rf_superbowl_mse <- mean(
 )
 rf_superbowl_mse
 
-#Teams actually in playoffs each season
-# Add predicted probabilities to testing data
-playoff_superbowl_results <- test_superbowl %>%
-  mutate(
-    predicted_probability = rf_superbowl_probability
-  ) %>%
-  filter(made_playoffs == 1) %>%
-  group_by(season) %>%
-  mutate(
-    predicted_rank = min_rank(desc(predicted_probability))
-  ) %>%
-  ungroup()
-# Show the actual champion's rank each season
-playoff_superbowl_results %>%
-  filter(won_superbowl == 1) %>%
-  select(
-    season,
-    team,
-    predicted_probability,
-    predicted_rank
-  ) %>%
-  arrange(season)
-
-
 
 #Ridge
 ridge_superbowl_cv <- cv.glmnet(
@@ -611,23 +590,70 @@ ridge_superbowl_probability <- predict(
   s = "lambda.min",
   type = "response"
 )[, 1]
+# Calculate testing MSE
+ridge_superbowl_mse <- mean(
+  (y_test_superbowl - ridge_superbowl_probability)^2
+)
+ridge_superbowl_mse
 
-# Add ridge predictions
-ridge_playoff_results <- test_superbowl %>%
-  mutate(
-    predicted_probability = ridge_superbowl_probability
-  ) %>%
+
+
+#LASSO
+lasso_superbowl_cv <- cv.glmnet(
+  x_train_superbowl,
+  y_train_superbowl,
+  alpha = 1,
+  family = "binomial",
+  type.measure = "mse"
+)
+lasso_superbowl_probability <- predict(
+  lasso_superbowl_cv,
+  newx = x_test_superbowl,
+  s = "lambda.min",
+  type = "response"
+)[, 1]
+# Calculate testing MSE
+lasso_superbowl_mse <- mean(
+  (y_test_superbowl - lasso_superbowl_probability)^2
+)
+lasso_superbowl_mse
+
+
+
+```
+
+```{r}
+
+#Champion ranking
+
+# Random Forest rankings
+playoff_superbowl_results <- test_superbowl %>%
+  mutate(predicted_probability = rf_superbowl_probability) %>%
   filter(made_playoffs == 1) %>%
   group_by(season) %>%
-  mutate(
-    predicted_rank = min_rank(desc(predicted_probability))
-  ) %>%
+  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
   ungroup()
-# Compare champion rankings
-ridge_playoff_results %>%
-  filter(won_superbowl == 1) %>%
-  select(season, team, predicted_probability, predicted_rank)
 
+# Ridge rankings
+ridge_playoff_results <- test_superbowl %>%
+  mutate(predicted_probability = ridge_superbowl_probability) %>%
+  filter(made_playoffs == 1) %>%
+  group_by(season) %>%
+  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
+  ungroup()
+
+# LASSO rankings
+lasso_playoff_results <- test_superbowl %>%
+  mutate(predicted_probability = lasso_superbowl_probability) %>%
+  filter(made_playoffs == 1) %>%
+  group_by(season) %>%
+  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
+  ungroup()
+
+```
+
+
+```{r}
 
 #PREDICT 2026
 
@@ -652,23 +678,56 @@ rf_2026_probability <- predict(
   newdata = x_2026_clean,
   type = "prob"
 )[, "1"]
+
+
 # Attach probabilities to 2026 team data
-superbowl_2026_predictions <- team_season_week12_all %>%
-  filter(season == 2026) %>%
+superbowl_2026_predictions <- team_season_week12_2026 %>%
   mutate(
     predicted_probability = rf_2026_probability
   )
-# Keep ONLY the 14 teams predicted to make the playoffs
+
+# Keep ONLY the 14 predicted playoff teams
 superbowl_2026_predictions <- superbowl_2026_predictions %>%
   filter(team %in% predicted_playoff_teams$team) %>%
   arrange(desc(predicted_probability))
+
 # Display rankings
 superbowl_2026_predictions %>%
-  select(team, predicted_probability)
-
-
+  select(team, predicted_probability) %>%
+  print(n = Inf)
 ```
 
+```{r}
+# GRAPH: PREDICTED 2026 SUPER BOWL WINNER
+
+ggplot(
+  superbowl_2026_predictions,
+  aes(
+    x = reorder(team, predicted_probability),
+    y = predicted_probability
+  )
+) +
+  geom_col(fill = "darkgreen") +
+  coord_flip() +
+  scale_y_continuous(
+    labels = scales::percent_format(),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    title = "Predicted Probability of Winning Super Bowl LXI",
+    subtitle = "Random Forest Model — Top 14 Predicted Playoff Teams",
+    x = "NFL Team",
+    y = "Predicted Probability"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    axis.text.y = element_text(size = 9),
+    axis.text.x = element_text(size = 8),
+    axis.title = element_text(size = 9)
+  )
+
+```
 
 
 
