@@ -282,123 +282,140 @@ predicted_playoff_teams %>%
 
 #STEP 3: CREATE A MODEL THAT PREDICTS THE WINNER OF EACH PLAYOFF MATCH
 
-#I am going to group by season and team, and estimate probabilityn of playoff teams winning superbowl, rather than estimating each matchup. this will create more training observations
+#I am going to group by season and team, and estimate probability of playoff teams winning superbowl, rather than estimating each matchup. similar to step one, but just with a different response variable.
 
-# Every team that made the playoffs
-playoff_teams <- schedules %>%
-  filter(
-    game_type %in% c("WC", "DIV", "CON", "SB"),
-    season >= 1999,
-    season <= 2025
-  ) %>%
-  select(season, home_team, away_team) %>%
-  pivot_longer(
-    cols = c(home_team, away_team),
-    values_to = "team"
-  ) %>%
-  distinct(season, team)
-# Each season's Super Bowl champion
-super_bowl_champions <- schedules %>%
-  filter(
-    game_type == "SB",
-    season >= 1999,
-    season <= 2025
-  ) %>%
+# Identify Super Bowl winners
+superbowl_winners <- schedules %>%
+  filter(game_type == "SB") %>%
   mutate(
-    champion = ifelse(
+    winner = ifelse(
       home_score > away_score,
       home_team,
       away_team
     )
   ) %>%
-  select(season, champion)
-superbowl_data <- playoff_teams %>%
-  left_join(super_bowl_champions, by = "season") %>%
+  select(season, winner) %>%
   mutate(
-    won_superbowl = as.integer(team == champion)
+    winner = recode(
+      winner,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    )
   ) %>%
-  select(-champion) %>%
+  rename(team = winner)
+
+# Create Super Bowl prediction dataset using ALL teams
+superbowl_data <- team_season_week12_all %>%
   left_join(
-    team_season_week12_all,
+    superbowl_winners %>%
+      mutate(won_superbowl = 1),
     by = c("season", "team")
-  )
-
-#Missing teams again
-team_season_week12_all %>%
-  filter(team %in% c("LA", "LAR", "LV", "LAC", "STL", "OAK", "SD")) %>%
-  distinct(season, team) %>%
-  arrange(season, team)
-playoff_teams_fixed <- playoff_teams %>%
+  ) %>%
   mutate(
-    team = recode(
-      team,
-      "STL" = "LA",
-      "OAK" = "LV",
-      "SD" = "LAC"
-    )
+    won_superbowl = coalesce(won_superbowl, 0L)
   )
-superbowl_data <- playoff_teams_fixed %>%
-  left_join(super_bowl_champions, by = "season") %>%
-  mutate(won_superbowl = as.integer(team == champion)) %>%
-  select(-champion) %>%
-  left_join(team_season_week12_all, by = c("season", "team"))
 
-#One incorrect coding for superbowl
-super_bowl_champions <- super_bowl_champions %>%
-  mutate(
-    champion = recode(
-      champion,
-      "STL" = "LA",
-      "OAK" = "LV",
-      "SD" = "LAC"
-    )
-  )
-superbowl_data <- playoff_teams_fixed %>%
-  left_join(super_bowl_champions, by = "season") %>%
-  mutate(won_superbowl = as.integer(team == champion)) %>%
-  select(-champion) %>%
-  left_join(team_season_week12_all, by = c("season", "team"))
-
-
-
-#Training testing split
+# Split data
 train_superbowl <- superbowl_data %>%
   filter(season >= 1999, season <= 2019)
+
 test_superbowl <- superbowl_data %>%
   filter(season >= 2020, season <= 2025)
 
-# Separate predictors and response variable
+# Remove zero-variance predictors
+predictors_clean <- setdiff(all_predictors, zero_variance)
+# Build predictor matrices
 x_train_superbowl <- train_superbowl %>%
-  select(-season, -team, -won_superbowl)
+  select(all_of(predictors_clean)) %>%
+  as.matrix()
 
 x_test_superbowl <- test_superbowl %>%
-  select(-season, -team, -won_superbowl)
-
+  select(all_of(predictors_clean)) %>%
+  as.matrix()
+# Response variables
 y_train_superbowl <- train_superbowl$won_superbowl
 y_test_superbowl <- test_superbowl$won_superbowl
 
+
+
+#Random forest
+library(randomForest)
+#Fit
+rf_superbowl <- randomForest(
+  x = x_train_superbowl,
+  y = as.factor(y_train_superbowl),
+  ntree = 1000,
+  importance = TRUE
+)
+# Predict probabilities
+rf_superbowl_probability <- predict(
+  rf_superbowl,
+  newdata = x_test_superbowl,
+  type = "prob"
+)[, "1"]
+# Calculate testing MSE
+rf_superbowl_mse <- mean(
+  (y_test_superbowl - rf_superbowl_probability)^2
+)
+rf_superbowl_mse
+
+#Teams actually in playoffs each season
+# Add predicted probabilities to testing data
+playoff_superbowl_results <- test_superbowl %>%
+  mutate(
+    predicted_probability = rf_superbowl_probability
+  ) %>%
+  filter(made_playoffs == 1) %>%
+  group_by(season) %>%
+  mutate(
+    predicted_rank = min_rank(desc(predicted_probability))
+  ) %>%
+  ungroup()
+# Show the actual champion's rank each season
+playoff_superbowl_results %>%
+  filter(won_superbowl == 1) %>%
+  select(
+    season,
+    team,
+    predicted_probability,
+    predicted_rank
+  ) %>%
+  arrange(season)
+
+
+
 #Ridge
 ridge_superbowl_cv <- cv.glmnet(
-  x = as.matrix(x_train_superbowl),
-  y = y_train_superbowl,
-  family = "binomial",
+  x_train_superbowl,
+  y_train_superbowl,
   alpha = 0,
-  type.measure = "deviance"
+  family = "binomial",
+  type.measure = "mse"
 )
-# Predict Super Bowl probabilities
+# Ridge regression probabilities
 ridge_superbowl_probability <- predict(
   ridge_superbowl_cv,
-  newx = as.matrix(x_test_superbowl),
+  newx = x_test_superbowl,
   s = "lambda.min",
   type = "response"
-)
-# Calculate test MSE
-ridge_superbowl_mse <- mean(
-  (y_test_superbowl - ridge_superbowl_probability)^2
-)
-#0.06646825...same as baseline again!!
+)[, 1]
 
-
+# Add ridge predictions
+ridge_playoff_results <- test_superbowl %>%
+  mutate(
+    predicted_probability = ridge_superbowl_probability
+  ) %>%
+  filter(made_playoffs == 1) %>%
+  group_by(season) %>%
+  mutate(
+    predicted_rank = min_rank(desc(predicted_probability))
+  ) %>%
+  ungroup()
+# Compare champion rankings
+ridge_playoff_results %>%
+  filter(won_superbowl == 1) %>%
+  select(season, team, predicted_probability, predicted_rank)
 
 
 ```
@@ -410,7 +427,14 @@ ridge_superbowl_mse <- mean(
 
 
 
+
+
+
+
 ```{r}
+
+
+#DELETED CODE
 
 team_stats_week12 <- team_stats %>%
   filter(
@@ -766,6 +790,120 @@ rf_game_prob <- predict(
 rf_game_mse <- mean(
   (y_test_games - rf_game_prob)^2
 )
+
+# Every team that made the playoffs
+playoff_teams <- schedules %>%
+  filter(
+    game_type %in% c("WC", "DIV", "CON", "SB"),
+    season >= 1999,
+    season <= 2025
+  ) %>%
+  select(season, home_team, away_team) %>%
+  pivot_longer(
+    cols = c(home_team, away_team),
+    values_to = "team"
+  ) %>%
+  distinct(season, team)
+# Each season's Super Bowl champion
+super_bowl_champions <- schedules %>%
+  filter(
+    game_type == "SB",
+    season >= 1999,
+    season <= 2025
+  ) %>%
+  mutate(
+    champion = ifelse(
+      home_score > away_score,
+      home_team,
+      away_team
+    )
+  ) %>%
+  select(season, champion)
+superbowl_data <- playoff_teams %>%
+  left_join(super_bowl_champions, by = "season") %>%
+  mutate(
+    won_superbowl = as.integer(team == champion)
+  ) %>%
+  select(-champion) %>%
+  left_join(
+    team_season_week12_all,
+    by = c("season", "team")
+  )
+
+#Missing teams again
+team_season_week12_all %>%
+  filter(team %in% c("LA", "LAR", "LV", "LAC", "STL", "OAK", "SD")) %>%
+  distinct(season, team) %>%
+  arrange(season, team)
+playoff_teams_fixed <- playoff_teams %>%
+  mutate(
+    team = recode(
+      team,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    )
+  )
+superbowl_data <- playoff_teams_fixed %>%
+  left_join(super_bowl_champions, by = "season") %>%
+  mutate(won_superbowl = as.integer(team == champion)) %>%
+  select(-champion) %>%
+  left_join(team_season_week12_all, by = c("season", "team"))
+
+#One incorrect coding for superbowl
+super_bowl_champions <- super_bowl_champions %>%
+  mutate(
+    champion = recode(
+      champion,
+      "STL" = "LA",
+      "OAK" = "LV",
+      "SD" = "LAC"
+    )
+  )
+superbowl_data <- playoff_teams_fixed %>%
+  left_join(super_bowl_champions, by = "season") %>%
+  mutate(won_superbowl = as.integer(team == champion)) %>%
+  select(-champion) %>%
+  left_join(team_season_week12_all, by = c("season", "team"))
+
+
+
+#Training testing split
+train_superbowl <- superbowl_data %>%
+  filter(season >= 1999, season <= 2019)
+test_superbowl <- superbowl_data %>%
+  filter(season >= 2020, season <= 2025)
+
+# Separate predictors and response variable
+x_train_superbowl <- train_superbowl %>%
+  select(-season, -team, -won_superbowl)
+
+x_test_superbowl <- test_superbowl %>%
+  select(-season, -team, -won_superbowl)
+
+y_train_superbowl <- train_superbowl$won_superbowl
+y_test_superbowl <- test_superbowl$won_superbowl
+
+#Ridge
+ridge_superbowl_cv <- cv.glmnet(
+  x = as.matrix(x_train_superbowl),
+  y = y_train_superbowl,
+  family = "binomial",
+  alpha = 0,
+  type.measure = "deviance"
+)
+# Predict Super Bowl probabilities
+ridge_superbowl_probability <- predict(
+  ridge_superbowl_cv,
+  newx = as.matrix(x_test_superbowl),
+  s = "lambda.min",
+  type = "response"
+)
+# Calculate test MSE
+ridge_superbowl_mse <- mean(
+  (y_test_superbowl - ridge_superbowl_probability)^2
+)
+#0.06646825...same as baseline again!!
 
 #NONE of these models are preforming well or helping me predict. i think it is overfitting becase i have about 231 training observations and 130 predictors.
 
