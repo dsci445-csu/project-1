@@ -485,6 +485,8 @@ ggplot(
     legend.position = "bottom"
   )
 
+ggsave("playoff_predictions.png", width = 8, height = 5)
+
 ```
 
 
@@ -726,6 +728,8 @@ ggplot(
     axis.text.x = element_text(size = 8),
     axis.title = element_text(size = 9)
   )
+
+ggsave("superbowl_predictions.png", width = 8, height = 5)
 
 ```
 
