@@ -16,7 +16,7 @@ options(
 )
 ```
 
-# Project goa
+# Project goal
 
 - `"all_weeks"`: train on the weekly snapshots of every historical season, weeks 1 through `max_train_week` (16 by default).
 - `"single_week"`: train only on the snapshot from the same week as the prediction.
@@ -25,6 +25,12 @@ Either way, the 2026 prediction uses only 2026 data through `predict_week` (week
 
 The historical outcome is whether a team won its season's Super Bowl. The 2026 outcome is unknown and is what the model predicts.
 
+
+Maybe add bic scoring  for model selection
+
+WHich players (this year)
+
+Predict winner from sims?
 
 # 1. Setup and settings
 
@@ -61,10 +67,10 @@ scale_within_season <- TRUE       # compare each team to the league in the same
 use_snap_weights  <- TRUE   # weight injuries by how much the player played
 use_kicking_stats <- FALSE   # add kicker features
 snap_start_season <- 2012   # snap-count data begins in 2012
-a
+ 
 # ---- Validation and models ---------------------------------------------
 cv_scheme     <- "leave_one_season_out"  # or "5fold" (much faster)
-models_to_run <- c("lasso", "ridge", "rf", "xgboost")
+models_to_run <- c("lasso", "ridge")#, "rf", "xgboost")  #Commented out the rf and xgboost as they take forever to run and the choosen model was ridge with them
 select_by     <- "brier"   # "brier", "median_champion_rank", or "roc_auc"
 tune_size     <- 8         # tuning combinations for rf and xgboost
 use_parallel  <- FALSE    # TRUE uses all but one CPU core
@@ -869,3 +875,604 @@ Limitations:
 5. If week 13 has not been played yet, the prediction uses the latest completed week and the output says so.
 6. The percentages are relative model scores converted to sum to 100%. Use the calibration plot and Brier skill score to judge how far to trust them.
 
+# 15. Simulate the 2026 playoffs
+
+The player-only game-winner model estimates the probability of one playoff team beating another. The simulation uses those matchup probabilities to repeatedly play out the NFL playoff bracket.
+
+The 2026 regular season is still in progress, so the final playoff teams and seeds are not known yet. The previous section simulates the remaining regular-season schedule and automatically creates a projected 14-team bracket. When the playoff field becomes official, replace the projected seeds with the actual seeds.
+
+This is still a **player-only simulation**. It does not yet include the team-statistics or play-calling features being developed separately.
+
+Before simulating games, this section trains a game-winner model using historical late-season regular-season games (Weeks 13 onward) and playoff games. Each training example compares the home team's player features with the away team's player features. The features are built through the same Week 12 cutoff used for the current 2026 prediction, which keeps the historical inputs comparable to the current teams.
+
+```{r playoff-game-model}
+# Historical late-season regular-season games and playoff games.
+cutoff_week <- week_used
+
+playoff_games <- load_schedules(historical_seasons) |>
+  filter(
+    game_type %in% c("REG", "WC", "DIV", "CON", "SB"),
+    (game_type != "REG" | week > cutoff_week),
+    !is.na(home_score),
+    !is.na(away_score)
+  ) |>
+  mutate(
+    home_team = clean_team_abbrs(home_team),
+    away_team = clean_team_abbrs(away_team),
+    home_win = factor(
+      if_else(home_score > away_score, "yes", "no"),
+      levels = c("yes", "no")
+    )
+  )
+
+# Build home-team and away-team versions of the player-only features.
+home_player_features <- player_data |>
+  filter(season %in% historical_seasons, snapshot_week == cutoff_week) |>
+  select(season, team, all_of(player_predictors)) |>
+  rename_with(~ paste0("home_", .x), all_of(player_predictors))
+
+away_player_features <- player_data |>
+  filter(season %in% historical_seasons, snapshot_week == cutoff_week) |>
+  select(season, team, all_of(player_predictors)) |>
+  rename_with(~ paste0("away_", .x), all_of(player_predictors))
+
+playoff_game_data <- playoff_games |>
+  select(season, home_team, away_team, home_win) |>
+  left_join(
+    home_player_features,
+    by = c("season", "home_team" = "team")
+  ) |>
+  left_join(
+    away_player_features,
+    by = c("season", "away_team" = "team")
+  )
+
+# Create one feature per statistic: home team's value minus away team's value.
+for (variable in player_predictors) {
+  playoff_game_data[[paste0(variable, "_diff")]] <-
+    playoff_game_data[[paste0("home_", variable)]] -
+    playoff_game_data[[paste0("away_", variable)]]
+}
+
+playoff_game_data <- playoff_game_data |>
+  select(season, home_win, ends_with("_diff")) |>
+  drop_na(home_win)
+
+if (nrow(playoff_game_data) == 0) {
+  stop("No historical playoff games matched the player feature data.")
+}
+
+# Keep each season together when validating the game-winner model.
+set.seed(445)
+playoff_folds <- group_vfold_cv(
+  playoff_game_data,
+  group = season,
+  v = 5
+)
+
+game_recipe <- recipe(home_win ~ ., data = playoff_game_data) |>
+  update_role(season, new_role = "id") |>
+  update_role_requirements(role = "id", bake = FALSE) |>
+  step_zv(all_predictors()) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+game_spec <- logistic_reg(
+  penalty = tune(),
+  mixture = 0
+) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+game_workflow <- workflow() |>
+  add_recipe(game_recipe) |>
+  add_model(game_spec)
+
+set.seed(445)
+game_results <- tune_grid(
+  game_workflow,
+  resamples = playoff_folds,
+  grid = grid_regular(
+    penalty(range = c(-4, 0)),
+    levels = 15
+  ),
+  metrics = metric_set(roc_auc, brier_class)
+)
+
+best_game_model <- select_best(game_results, metric = "roc_auc")
+final_game_workflow <- finalize_workflow(game_workflow, best_game_model)
+game_winner_fit <- fit(final_game_workflow, data = playoff_game_data)
+
+cat("Historical late-season and playoff games used:", nrow(playoff_game_data), "\n")
+cat(
+  "Game model cross-validated ROC AUC:",
+  round(show_best(game_results, metric =  "roc_auc", n = 1)$mean, 3),
+  "\n"
+)
+
+# Optional: inspect all game-model tuning results.
+# collect_metrics(game_results)
+```
+
+
+
+ # 16. Simulate the remaining regular-season games
+
+This section uses the player-only game-winner model to simulate every remaining 2026 regular-season game. It repeats the season simulation thousands of times, recalculates the standings, and estimates each team's chance of earning each playoff seed. The most common projected seed assignment is then passed into the playoff simulation below.
+
+The standings use win percentage, division win percentage, and conference win percentage as tiebreakers. The NFL has additional head-to-head and strength-of-victory rules, so close ties may not match the official NFL tiebreaker order exactly. Ties in individual games are not simulated.
+
+```{r remaining-season-simulation}
+regular_season_simulations <- 1000
+
+# Get the 2026 schedule and separate completed games from games still to play.
+# Conference and division labels come from load_teams(), not the schedule.
+team_info <- load_teams(current = TRUE) |>
+  transmute(
+    team = clean_team_abbrs(team_abbr),
+    conference = team_conf,
+    division = team_division
+  ) |>
+  distinct(team, .keep_all = TRUE)
+
+if (nrow(team_info) != 32) {
+  stop("Expected 32 teams in load_teams(), got ", nrow(team_info))
+}
+
+season_schedule <- load_schedules(target_season) |>
+  filter(game_type == "REG") |>
+  mutate(
+    home_team = clean_team_abbrs(home_team),
+    away_team = clean_team_abbrs(away_team)
+  ) |>
+  left_join(
+    team_info |> rename_with(~ paste0("home_", .x), c(conference, division)),
+    by = c("home_team" = "team")
+  ) |>
+  left_join(
+    team_info |> rename_with(~ paste0("away_", .x), c(conference, division)),
+    by = c("away_team" = "team")
+  )
+
+completed_games <- season_schedule |>
+  filter(!is.na(home_score), !is.na(away_score)) |>
+  mutate(home_win = as.integer(home_score > away_score))
+
+remaining_games <- season_schedule |>
+  filter(is.na(home_score) | is.na(away_score))
+
+if (nrow(remaining_games) == 0) {
+  stop("No remaining 2026 regular-season games were found.")
+}
+
+# Build the player-stat difference for every remaining matchup.
+current_team_features <- player_data |>
+  filter(season == target_season, snapshot_week == week_used) |>
+  select(team, all_of(player_predictors))
+
+missing_schedule_teams <- setdiff(
+  unique(c(remaining_games$home_team, remaining_games$away_team)),
+  current_team_features$team
+)
+
+if (length(missing_schedule_teams) > 0) {
+  stop(
+    "Missing 2026 player features for scheduled teams: ",
+    paste(missing_schedule_teams, collapse = ", ")
+  )
+}
+
+remaining_pair_features <- map2_dfr(
+  remaining_games$home_team,
+  remaining_games$away_team,
+  function(home, away) {
+    home_values <- current_team_features |> filter(team == home)
+    away_values <- current_team_features |> filter(team == away)
+
+    differences <- map(player_predictors, function(variable) {
+      home_values[[variable]][1] - away_values[[variable]][1]
+    })
+    names(differences) <- paste0(player_predictors, "_diff")
+    as_tibble(differences)
+  }
+)
+
+
+remaining_games$home_win_probability <- predict(
+  game_winner_fit,
+  new_data = remaining_pair_features,
+  type = "prob"
+)$.pred_yes
+
+# Turn game results into one row per team-game, then calculate the records
+# needed for a basic division and conference seeding calculation.
+get_projected_seeds <- function(game_results, team_info) {
+  home_results <- game_results |>
+    transmute(
+      team = home_team,
+      opponent = away_team,
+      win = home_win,
+      conference = home_conference,
+      division = home_division,
+      opponent_conference = away_conference,
+      opponent_division = away_division
+    )
+
+  away_results <- game_results |>
+    transmute(
+      team = away_team,
+      opponent = home_team,
+      win = 1 - home_win,
+      conference = away_conference,
+      division = away_division,
+      opponent_conference = home_conference,
+      opponent_division = home_division
+    )
+
+  team_records <- bind_rows(home_results, away_results) |>
+    group_by(team, conference, division) |>
+    summarise(
+      wins = sum(win),
+      losses = n() - sum(win),
+      division_wins = sum(win[division == opponent_division]),
+      division_games = sum(division == opponent_division),
+      conference_wins = sum(win[conference == opponent_conference]),
+      conference_games = sum(conference == opponent_conference),
+      .groups = "drop"
+    ) |>
+    mutate(
+      win_pct = wins / pmax(wins + losses, 1),
+      division_pct = division_wins / pmax(division_games, 1),
+      conference_pct = conference_wins / pmax(conference_games, 1)
+    )
+
+  division_winners <- team_records |>
+    group_by(conference, division) |>
+    arrange(desc(win_pct), desc(division_pct), desc(conference_pct), team, .by_group = TRUE) |>
+    slice(1) |>
+    ungroup()
+
+  bind_rows(lapply(c("AFC", "NFC"), function(conf) {
+    conf_records <- team_records |> filter(conference == conf)
+    conf_division_winners <- division_winners |> filter(conference == conf)
+
+    division_seeds <- conf_division_winners |>
+      arrange(desc(win_pct), desc(division_pct), desc(conference_pct), team) |>
+      mutate(seed = row_number()) |>
+      select(conference, seed, team)
+
+    wildcards <- conf_records |>
+      filter(!team %in% conf_division_winners$team) |>
+      arrange(desc(win_pct), desc(conference_pct), desc(division_pct), team) |>
+      slice_head(n = 3) |>
+      mutate(seed = row_number() + 4) |>
+      select(conference, seed, team)
+
+    bind_rows(division_seeds, wildcards)
+  }))
+}
+
+# Current completed results stay fixed. Only the remaining games are randomized.
+set.seed(445)
+regular_season_results <- map_dfr(seq_len(regular_season_simulations), function(sim) {
+  simulated_future <- remaining_games |>
+    mutate(
+      home_win = as.integer(runif(n()) < home_win_probability)
+    )
+
+  all_results <- bind_rows(
+    completed_games |> select(home_team, away_team, home_win,
+                              home_conference, away_conference,
+                              home_division, away_division),
+    simulated_future |> select(home_team, away_team, home_win,
+                               home_conference, away_conference,
+                               home_division, away_division)
+  )
+
+  get_projected_seeds(all_results, team_info) |>
+    mutate(simulation = sim)
+})
+
+# Estimate playoff and seed probabilities across all simulated seasons.
+playoff_seed_probabilities <- regular_season_results |>
+  count(conference, seed, team, name = "times_at_seed") |>
+  mutate(probability = times_at_seed / regular_season_simulations)
+
+playoff_team_probabilities <- regular_season_results |>
+  distinct(simulation, conference, team) |>
+  count(conference, team, name = "playoff_appearances") |>
+  mutate(playoff_probability = 100 * playoff_appearances / regular_season_simulations) |>
+  arrange(conference, desc(playoff_probability), team)
+
+# Pick one coherent projected bracket. A greedy assignment prevents the
+# same team from being assigned to more than one seed in a conference.
+modal_seed_assignment <- playoff_seed_probabilities |>
+  arrange(conference, desc(probability), seed, team) |>
+  group_by(conference) |>
+  group_modify(function(.x, .y) {
+    selected <- tibble(seed = integer(), team = character())
+    for (i in seq_len(nrow(.x))) {
+      candidate <- .x[i, ]
+      if (!candidate$seed %in% selected$seed &&
+          !candidate$team %in% selected$team) {
+        selected <- bind_rows(selected, candidate |> select(seed, team))
+      }
+      if (nrow(selected) == 7) break
+    }
+    selected
+  }) |>
+  ungroup() |>
+  select(conference, seed, team) |>
+  arrange(conference, seed)
+
+if (nrow(modal_seed_assignment) != 14) {
+  stop("The projected playoff bracket could not be completed. Check the schedule and standings data.")
+}
+
+projected_playoff_seeds <- modal_seed_assignment
+
+cat("Remaining regular-season games:", nrow(remaining_games), "\n")
+cat("Regular-season simulations:", regular_season_simulations, "\n\n")
+
+cat("Projected playoff field and seeds from the simulated seasons:\n")
+print(projected_playoff_seeds, n = 14)
+
+cat("\nPlayoff qualification probabilities:\n")
+print(
+  playoff_team_probabilities |>
+    mutate(playoff_probability = round(playoff_probability, 1)),
+  n = 32
+)
+
+write_csv(
+  playoff_team_probabilities,
+  "player_only_2026_playoff_qualification_probabilities.csv"
+)
+write_csv(
+  playoff_seed_probabilities,
+  "player_only_2026_playoff_seed_probabilities.csv"
+)
+```
+
+```{r playoff-settings}
+# Use the projected bracket produced by the remaining-season simulation.
+# Replace projected_playoff_seeds with official seeds once the field is set.
+run_playoff_simulation <- TRUE
+
+# The projected seed assignment is generated automatically above.
+# Example format:
+# playoff_seeds <- tribble(
+#   ~conference, ~seed, ~team,
+#   "AFC", 1, "BUF",
+#   "AFC", 2, "KC",
+#   "AFC", 3, "BAL",
+#   "AFC", 4, "HOU",
+#   "AFC", 5, "MIA",
+#   "AFC", 6, "CIN",
+#   "AFC", 7, "PIT",
+#   "NFC", 1, "PHI",
+#   "NFC", 2, "DET",
+#   "NFC", 3, "SF",
+#   "NFC", 4, "TB",
+#   "NFC", 5, "DAL",
+#   "NFC", 6, "GB",
+#   "NFC", 7, "SEA"
+# )
+
+playoff_seeds <- projected_playoff_seeds
+
+number_of_simulations <- 10000
+```
+
+```{r playoff-simulation}
+run_playoff_simulation = TRUE
+if (!run_playoff_simulation) {
+  cat("Playoff simulation is turned off. Enter the 14 seeds above and set run_playoff_simulation <- TRUE to run it.\n")
+} else {
+  # Check the bracket structure before starting.
+  playoff_seeds <- playoff_seeds |>
+    mutate(
+      conference = toupper(conference),
+      team = clean_team_abbrs(team),
+      seed = as.integer(seed)
+    )
+
+  valid_bracket <-
+    nrow(playoff_seeds) == 14 &&
+    setequal(unique(playoff_seeds$conference), c("AFC", "NFC")) &&
+    all(playoff_seeds |> count(conference) |> pull(n) == 7) &&
+    all(playoff_seeds |> group_by(conference) |> summarise(ok = setequal(seed, 1:7)) |> pull(ok)) &&
+    !anyDuplicated(playoff_seeds$team)
+
+  if (!valid_bracket) {
+    stop("playoff_seeds must contain 14 unique teams, with seeds 1 through 7 in both the AFC and NFC.")
+  }
+
+  # Prepare current player features for the 14 playoff teams.
+  current_team_features <- player_data |>
+  filter(season == target_season, snapshot_week == week_used) |>
+  select(team, all_of(player_predictors))
+
+  missing_teams <- setdiff(playoff_seeds$team, current_team_features$team)
+  if (length(missing_teams) > 0) {
+    stop("These playoff teams are missing from the 2026 player data: ", paste(missing_teams, collapse = ", "))
+  }
+
+  # Predict each possible pair once, then use the probabilities in every simulation.
+  team_pairs <- expand_grid(
+  team_a = playoff_seeds$team,
+  team_b = playoff_seeds$team
+) |>
+  filter(team_a != team_b)    # was: team_a < team_b
+
+  pair_features <- map2_dfr(team_pairs$team_a, team_pairs$team_b, function(team_a, team_b) {
+    features_a <- current_team_features |> filter(team == team_a)
+    features_b <- current_team_features |> filter(team == team_b)
+
+    differences <- map(player_predictors, function(variable) {
+      features_a[[variable]][1] - features_b[[variable]][1]
+    })
+    names(differences) <- paste0(player_predictors, "_diff")
+    as_tibble(differences)
+  })
+
+  pair_predictions <- predict(
+    game_winner_fit,
+    new_data = pair_features,
+    type = "prob"
+  )
+
+  pair_probabilities <- bind_cols(team_pairs, pair_predictions) |>
+  select(team_a, team_b, p = .pred_yes)
+
+playoff_teams <- playoff_seeds$team
+probability_matrix <- matrix(
+  NA_real_,
+  nrow = length(playoff_teams),
+  ncol = length(playoff_teams),
+  dimnames = list(playoff_teams, playoff_teams)
+)
+
+probability_matrix[cbind(pair_probabilities$team_a,
+                         pair_probabilities$team_b)] <- pair_probabilities$p
+
+# Average both home/away orderings so neither team gets home-field credit.
+probability_matrix <- (probability_matrix + (1 - t(probability_matrix))) / 2
+diag(probability_matrix) <- 0.5
+
+  # Simulate one matchup using the  trained player-only game-winner model.
+  simulate_game <- function(team_a, team_b, probabilities) {
+    probability_a <- probabilities[team_a, team_b]
+    if (runif(1) < probability_a) team_a else team_b
+  }
+
+  # Simulate one conference. The lowest remaining seed plays the #1 seed
+  # in the Divisional Round, following the NFL reseeding rule.
+  simulate_conference <- function(conference_name, seeds, probabilities) {
+    conf_seeds <- seeds |>
+      filter(conference == conference_name) |>
+      arrange(seed)
+
+    seed_team <- function(seed_number) {
+      conf_seeds$team[match(seed_number, conf_seeds$seed)]
+    }
+
+    wild_card_winners <- c(
+      simulate_game(seed_team(2), seed_team(7), probabilities),
+      simulate_game(seed_team(3), seed_team(6), probabilities),
+      simulate_game(seed_team(4), seed_team(5), probabilities)
+    )
+
+    remaining <- conf_seeds |>
+      filter(team %in% wild_card_winners) |>
+      arrange(seed)
+
+    lowest_seed_team <- remaining$team[which.max(remaining$seed)]
+    other_team <- remaining$team[remaining$team != lowest_seed_team]
+    top_seed <- seed_team(1)
+
+    divisional_winners <- c(
+      simulate_game(top_seed, lowest_seed_team, probabilities),
+      simulate_game(other_team[1], other_team[2], probabilities)
+    )
+
+    conference_champion <- simulate_game(
+      divisional_winners[1],
+      divisional_winners[2],
+      probabilities
+    )
+
+    list(
+      playoff_teams = conf_seeds$team,
+      divisional_teams = c(top_seed, wild_card_winners),
+      conference_finalists = divisional_winners,
+      champion = conference_champion
+    )
+  }
+
+  set.seed(445)
+  simulation_results <- map_dfr(seq_len(number_of_simulations), function(sim_number) {
+    afc_result <- simulate_conference("AFC", playoff_seeds, probability_matrix)
+    nfc_result <- simulate_conference("NFC", playoff_seeds, probability_matrix)
+
+    super_bowl_teams <- c(afc_result$champion, nfc_result$champion)
+    super_bowl_winner <- simulate_game(
+      super_bowl_teams[1],
+      super_bowl_teams[2],
+      probability_matrix
+    )
+
+    bind_rows(
+      tibble(team = afc_result$playoff_teams, stage = "Playoffs"),
+      tibble(team = nfc_result$playoff_teams, stage = "Playoffs"),
+      tibble(team = afc_result$divisional_teams, stage = "Divisional Round"),
+      tibble(team = nfc_result$divisional_teams, stage = "Divisional Round"),
+      tibble(team = afc_result$conference_finalists, stage = "Conference Championship"),
+      tibble(team = nfc_result$conference_finalists, stage = "Conference Championship"),
+      tibble(team = super_bowl_teams, stage = "Super Bowl"),
+      tibble(team = super_bowl_winner, stage = "Super Bowl Champion")
+    ) |>
+      mutate(simulation = sim_number)
+  })
+
+  stage_order <- c(
+    "Playoffs",
+    "Divisional Round",
+    "Conference Championship",
+    "Super Bowl",
+    "Super Bowl Champion"
+  )
+
+  playoff_probabilities <- simulation_results |>
+    distinct(simulation, team, stage) |>
+    count(team, stage, name = "times_reached") |>
+    mutate(
+      probability = times_reached / number_of_simulations,
+      percentage = 100 * probability,
+      stage = factor(stage, levels = stage_order)
+    ) |>
+    arrange(stage, desc(percentage), team)
+
+  # Display the most useful summary: chance of reaching each round and winning it.
+  playoff_summary <- playoff_probabilities |>
+    select(team, stage, percentage) |>
+    pivot_wider(
+      names_from = stage,
+      values_from = percentage,
+      values_fill = 0
+    ) |>
+    arrange(desc(`Super Bowl Champion`)) |>
+    mutate(across(where(is.numeric), ~ round(.x, 1)))
+
+  print(playoff_summary, n = 14)
+
+  # Save full results so they can be used in the group's final report.
+  write_csv(
+    playoff_summary,
+    "player_only_2026_playoff_simulation.csv"
+  )
+
+  cat("\nSimulations completed:", number_of_simulations, "\n")
+  cat(
+    "Champion probabilities total:",
+    round(sum(playoff_summary$`Super Bowl Champion`), 1),
+    "%\n"
+  )
+
+  # Plot the simulated Super Bowl champion probabilities.
+  playoff_summary |>
+    ggplot(aes(
+      x = reorder(team, `Super Bowl Champion`),
+      y = `Super Bowl Champion`
+    )) +
+    geom_col() +
+    coord_flip() +
+    labs(
+      title = "Player-Only Playoff Simulation",
+      subtitle = paste(number_of_simulations, "simulated playoff brackets"),
+      x = "Team",
+      y = "Estimated Super Bowl probability (%)"
+    ) }
+```
+
+The simulation reports the percentage of runs in which each team reached each round. A team's Super Bowl Champion percentage is its estimated championship probability under the player-only game-winner model and the entered bracket. These estimates will change when the playoff seeds are updated or when the group combines the player, team, and play-calling models.
