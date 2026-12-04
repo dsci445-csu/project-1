@@ -1,5 +1,1417 @@
 ---
 title: "NFLPlays"
-output: html_document
+params:
+  show_code: true
+output:
+  pdf_document:
+    dev: png
+    toc: true
+    toc_depth: 2
+    number_sections: true
+classoption: landscape
+geometry: margin=0.5in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{array}
 ---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = params$show_code, message = FALSE, warning = FALSE,
+                      fig.width = 9.5, fig.height = 4.8, fig.align = "center")
+```
+
+```{r libraries}
+library(nflreadr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(uwot)
+library(ranger)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+library(glmnet)
+options(digits = 3, dplyr.summarise.inform = FALSE)
+theme_set(theme_minimal(base_size = 11))
+
+knit_print.data.frame <- function(x, ...) {
+  knitr::asis_output(as.character(
+    kable(ungroup(x), format = "latex", booktabs = TRUE, longtable = TRUE, digits = 3) %>%
+      kable_styling(latex_options = "repeat_header", font_size = 8)
+  ))
+}
+for (cls in c("data.frame", "tbl_df", "grouped_df", "rowwise_df")) {
+  registerS3method("knit_print", cls, knit_print.data.frame)
+}
+```
+
+\newpage
+
+# Data preparation
+
+## Load data
+
+```{r load}
+keep <- c(
+  "play_id", "game_id", "season",
+  "posteam", "defteam", "posteam_type",
+  "down", "ydstogo", "yardline_100", "game_seconds_remaining", "score_differential",
+  "posteam_timeouts_remaining", "shotgun", "no_huddle", "spread_line", "div_game",
+  "roof", "temp", "wind",
+  "ep", "wp",
+  "play_type", "qb_dropback", "qb_scramble", "pass_length", "run_location",
+  "yards_gained", "epa", "wpa", "success", "first_down", "touchdown",
+  "interception", "fumble_lost", "sack",
+  "kick_distance", "return_yards", "touchback", "punt_blocked", "punt_inside_twenty",
+  "punt_fair_catch", "punt_downed", "punt_out_of_bounds", "punt_in_endzone",
+  "field_goal_result", "fixed_drive_result", "fumble_recovery_1_team", "td_team",
+  "extra_point_result", "two_point_conv_result", "two_point_attempt",
+  "third_down_converted", "third_down_failed", "aborted_play",
+  "desc"
+)
+
+first_season <- 2006
+
+cache_file <- "pbp_cache_2006.rds"
+pbp <- if (file.exists(cache_file)) readRDS(cache_file) else NULL
+if (is.null(pbp) || !all(keep %in% names(pbp))) {
+  pbp <- bind_rows(lapply(first_season:most_recent_season(),
+                          function(s) select(load_pbp(s), all_of(keep))))
+  saveRDS(pbp, cache_file)
+}
+pbp <- select(pbp, all_of(keep))
+```
+
+## Defensive looks
+
+```{r participation}
+part <- load_participation(seasons = 2016:2025) %>%
+  select(game_id = nflverse_game_id, play_id, defenders_in_box, defense_coverage_type)
+
+pbp <- left_join(pbp, part, by = c("game_id", "play_id"))
+rm(part)
+```
+
+## Situation bins and play calls
+
+```{r bins}
+dist_bin <- function(x) cut(x, c(0, 2, 6, 10, Inf), labels = c("1-2", "3-6", "7-10", "11+"))
+field_bin <- function(x) cut(x, c(0, 20, 35, 50, 80, 100),
+                             labels = c("red zone", "FG range", "opp 36-50", "own 21-50", "own 1-20"))
+dop_bin <- function(x) cut(x, c(-Inf, 1/3, 2/3, Inf), labels = c("low", "mid", "high"))
+```
+
+```{r derived}
+pbp <- pbp %>%
+  mutate(
+    time_used = pmin(1, pmax(0, 1 - game_seconds_remaining / 3600)),
+    dop_off = (1 - wp) * time_used,
+    dist = dist_bin(ydstogo),
+    field = field_bin(yardline_100),
+    dop_level = dop_bin(dop_off),
+    fake_punt = play_type %in% c("run", "pass") & down %in% 4 &
+                grepl("(Punt formation)", desc, fixed = TRUE),
+    play_call = case_when(
+      fake_punt ~ NA_character_,
+      play_type == "run" & qb_scramble == 0 & !is.na(run_location) ~ paste("run", run_location),
+      play_type == "pass" & !is.na(pass_length) ~ paste("pass", pass_length),
+      play_type == "punt" & punt_blocked == 0 & coalesce(aborted_play, 0) == 0 ~ "punt",
+      play_type == "field_goal" ~ play_type
+    ),
+    yards = if_else(play_type == "punt", kick_distance - coalesce(return_yards, 0), yards_gained),
+    fg_range = if_else(play_type %in% c("run", "pass"), yardline_100 - yards_gained <= 35, NA),
+    drive_scored = fixed_drive_result %in% c("Touchdown", "Field goal"),
+    def_look = case_when(
+      play_type == "pass" & !is.na(defense_coverage_type) ~ defense_coverage_type,
+      play_type == "run" & !is.na(defenders_in_box) ~ paste(defenders_in_box, "in box")
+    )
+  )
+```
+
+## Play groups
+
+```{r split}
+rushes <- filter(pbp, play_type == "run", qb_scramble == 0, !fake_punt)
+throws <- filter(pbp, play_type == "pass", !fake_punt)
+punts  <- filter(pbp, play_type == "punt", punt_blocked == 0, coalesce(aborted_play, 0) == 0)
+fgs    <- filter(pbp, play_type == "field_goal")
+
+punt_trick <- pbp %>%
+  filter((play_type == "punt" & (punt_blocked == 1 | coalesce(aborted_play, 0) == 1)) | fake_punt) %>%
+  mutate(trick_type = case_when(coalesce(aborted_play, 0) == 1 ~ "botched snap",
+                                punt_blocked == 1             ~ "blocked punt",
+                                play_type == "pass"           ~ "fake punt: pass",
+                                TRUE                          ~ "fake punt: run"))
+```
+
+### Offense EPA against each defensive look {-}
+
+```{r overview-looks}
+pbp %>%
+  filter(!is.na(def_look), !is.na(epa)) %>%
+  mutate(kind = if_else(play_type == "pass", "Pass: coverage shown", "Run: defenders in the box")) %>%
+  group_by(kind, def_look) %>%
+  summarise(plays = n(), epa = mean(epa), .groups = "drop") %>%
+  filter(plays >= 200) %>%
+  ggplot(aes(reorder(def_look, epa), epa, fill = plays)) +
+  geom_col() +
+  geom_hline(yintercept = 0, color = "grey40") +
+  coord_flip() +
+  facet_wrap(~kind, scales = "free_y") +
+  scale_fill_gradient(low = "grey80", high = "grey20", labels = scales::comma) +
+  labs(x = NULL, y = "Average offense EPA against this look", fill = "Plays")
+```
+
+\newpage
+
+# Mean EPA by play group
+
+### EPA summary by play group {-}
+
+```{r epa-groups}
+epa_groups <- bind_rows(rush = select(rushes, season, epa),
+                        pass = select(throws, season, epa),
+                        punt = select(punts, season, epa), .id = "group") %>%
+  filter(!is.na(epa))
+
+epa_groups %>%
+  group_by(group) %>%
+  summarise(plays = n(), mean_epa = mean(epa), median_epa = median(epa),
+            sd_epa = sd(epa), positive_share = mean(epa > 0))
+```
+
+\newpage
+
+### Punt outcomes {-}
+
+```{r punt-outcome}
+punts <- punts %>%
+  mutate(punt_outcome = case_when(
+           fumble_lost == 1 & fumble_recovery_1_team %in% posteam ~ "muffed, kicking team recovered",
+           td_team %in% defteam                                   ~ "returned for TD",
+           touchback == 1                                         ~ "touchback",
+           punt_fair_catch == 1                                   ~ "fair catch",
+           punt_downed %in% 1 | punt_out_of_bounds %in% 1         ~ "downed / out of bounds",
+           return_yards >= 20                                     ~ "returned 20+ yards",
+           !is.na(return_yards)                                   ~ "returned under 20 yards",
+           TRUE                                                   ~ "other"),
+         inside_20 = punt_inside_twenty == 1)
+
+n_clean_punts <- nrow(punts)
+punt_tab <- punts %>%
+  group_by(punt_outcome) %>%
+  summarise(punts = n(),
+            share = n() / n_clean_punts,
+            net_yards = mean(yards, na.rm = TRUE),
+            inside_20 = mean(inside_20, na.rm = TRUE),
+            epa = mean(epa, na.rm = TRUE)) %>%
+  arrange(desc(epa))
+punt_tab
+```
+
+### Mean EPA by punt outcome {-}
+
+```{r punts-bar, fig.height=3.8}
+outcome_colors <- c("muffed, kicking team recovered" = "#1E8449", "fair catch" = "#85C1E9",
+                    "downed / out of bounds" = "#2E6DA4", "returned under 20 yards" = "grey60",
+                    "touchback" = "#F4D03F", "returned 20+ yards" = "#E59866",
+                    "returned for TD" = "#7B241C", "other" = "black")
+ggplot(punt_tab, aes(epa, reorder(punt_outcome, epa), fill = punt_outcome)) +
+  geom_col() +
+  geom_text(aes(label = paste0(scales::comma(punts), " punts")), x = 0, hjust = -0.05, size = 3) +
+  geom_vline(xintercept = 0, color = "grey40") +
+  scale_fill_manual(values = outcome_colors) +
+  guides(fill = "none") +
+  labs(x = "Mean EPA for the punting team", y = NULL)
+```
+
+### Punt outcome EPA, inside vs. outside the 20 {-}
+
+```{r punts-in20, fig.height=3.4}
+punts %>%
+  filter(!punt_outcome %in% c("other")) %>%
+  group_by(punt_outcome, inside_20) %>%
+  summarise(punts = n(), epa = mean(epa, na.rm = TRUE), .groups = "drop") %>%
+  filter(punts >= 50) %>%
+  ggplot(aes(epa, punt_outcome, fill = inside_20)) +
+  geom_col(position = "dodge") +
+  geom_vline(xintercept = 0, color = "grey40") +
+  scale_fill_manual(values = c(`FALSE` = "grey65", `TRUE` = "#2E6DA4"), labels = c("No", "Yes")) +
+  labs(x = "Mean EPA", y = NULL, fill = "Ended inside\nthe 20")
+```
+
+### Net punt yards vs. EPA {-}
+
+```{r punts-scatter, fig.height=4.6}
+ggplot(arrange(punts, punt_outcome %in% c("muffed, kicking team recovered", "returned for TD")),
+       aes(yards, epa, color = punt_outcome)) +
+  geom_point(alpha = 0.25, size = 0.6) +
+  geom_smooth(aes(group = 1), color = "black", se = FALSE) +
+  scale_color_manual(values = outcome_colors) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = "Net punt yards", y = "EPA", color = "Outcome")
+```
+
+\newpage
+
+# Team outliers
+
+```{r standardize}
+standardize <- function(df, vars, k = 2) {
+  out <- df
+  for (s in unique(df$season)) {
+    win  <- df$season >= s - k & df$season <= s + k
+    rows <- df$season == s
+    for (v in vars) {
+      m  <- mean(df[[v]][win], na.rm = TRUE)
+      sd <- sd(df[[v]][win], na.rm = TRUE)
+      out[[v]][rows] <- (df[[v]][rows] - m) / sd
+    }
+  }
+  out
+}
+
+rushes_z <- standardize(rushes, "epa")
+throws_z <- standardize(throws, "epa")
+punts_z  <- standardize(punts,  "epa")
+fgs_z    <- standardize(fgs,    "epa")
+```
+
+```{r team-season}
+team_season <- function(z, side) {
+  z %>%
+    group_by(team = .data[[side]], season) %>%
+    summarise(plays = n(), epa = mean(epa, na.rm = TRUE), .groups = "drop") %>%
+    group_by(season) %>%
+    mutate(z = (epa - mean(epa)) / sd(epa), outlier = abs(z) > 2) %>%
+    ungroup()
+}
+
+off <- bind_rows(rush = team_season(rushes_z, "posteam"),
+                 pass = team_season(throws_z, "posteam"),
+                 punt = team_season(punts_z, "posteam"),
+                 fg   = team_season(fgs_z, "posteam"), .id = "group")
+
+def <- bind_rows(rush = team_season(rushes_z, "defteam"),
+                 pass = team_season(throws_z, "defteam"), .id = "group")
+```
+
+```{r off-best-plot, fig.height=4.2}
+ggplot(best_off, aes(z, reorder(paste(team, season), z))) +
+  geom_col(fill = "#C0392B") +
+  facet_wrap(~group, scales = "free_y", nrow = 1) +
+  labs(x = "SDs above league", y = NULL)
+```
+
+### Average team z-score by play group {-}
+
+```{r off-avg-heat, fig.height=7.2}
+ggplot(team_avg_z, aes(group, reorder(team, avg_z), fill = avg_z)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", avg_z)), size = 2.6) +
+  scale_fill_gradient2(low = "#2E6DA4", mid = "grey97", high = "#C0392B") +
+  labs(x = NULL, y = NULL, fill = "Avg z")
+```
+
+### Worst defensive team-seasons by play group {-}
+
+```{r def-worst}
+def %>% group_by(group) %>% slice_max(z, n = 5) %>% ungroup()
+```
+
+\newpage
+
+# Situations where certain plays do better
+
+```{r by-situation}
+plays <- filter(pbp, !is.na(play_call), !is.na(down))
+
+by_situation <- plays %>%
+  group_by(down, dist, play_call) %>%
+  summarise(n = n(),
+            epa = mean(epa, na.rm = TRUE),
+            yards = mean(yards, na.rm = TRUE),
+            success = mean(success, na.rm = TRUE),
+            .groups = "drop_last") %>%
+  mutate(share = n / sum(n)) %>%
+  filter(n >= 30, share >= 0.05)
+```
+
+### Best and worst play call for each down and distance {-}
+
+```{r best-worst}
+bind_rows(best = slice_max(by_situation, epa, n = 1),
+          worst = slice_min(by_situation, epa, n = 1), .id = "rank") %>%
+  arrange(down, dist, rank)
+```
+
+## Teams vs. play calls
+
+```{r resid}
+plays <- plays %>%
+  group_by(down, dist, field, play_call) %>%
+  mutate(resid = epa - mean(epa, na.rm = TRUE)) %>%
+  ungroup()
+
+team_vs_call <- function(side, years) {
+  plays %>%
+    filter(season %in% years) %>%
+    group_by(team = .data[[side]], play_call) %>%
+    summarise(n = n(),
+              avg = mean(resid, na.rm = TRUE),
+              t = avg / (sd(resid, na.rm = TRUE) / sqrt(n)),
+              yards = mean(yards, na.rm = TRUE),
+              .groups = "drop")
+}
+
+off_2025 <- team_vs_call("posteam", 2025)
+def_2025 <- team_vs_call("defteam", 2025)
+```
+
+### Significant offensive outliers, 2025 {-}
+
+```{r off-outliers}
+off_2025 %>% filter(abs(t) > 2) %>% arrange(desc(t))
+```
+
+### Defenses weakest against a play call, 2025 {-}
+
+```{r def-outliers}
+def_2025 %>% filter(t > 2) %>% arrange(desc(t))
+```
+
+### Team vs. play call, 2025 {-}
+
+```{r team-call-heat, fig.height=7.5}
+team_call_heat <- function(df, title) {
+  ggplot(df, aes(play_call, reorder(team, avg), fill = avg)) +
+    geom_tile(color = "white") +
+    geom_text(aes(label = if_else(abs(t) > 2, "*", "")), size = 4) +
+    scale_fill_gradient2(low = "#2E6DA4", mid = "grey97", high = "#C0392B",
+                         limits = c(-0.4, 0.4), oob = scales::squish) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = NULL, y = NULL, fill = "avg", title = title)
+}
+team_call_heat(off_2025, "Offense 2025 (red = better than league)") +
+  team_call_heat(def_2025, "Defense 2025 (red = gave up more than league)")
+```
+
+### Best defense against each play call, 2025 {-}
+
+```{r best-def}
+def_2025 %>%
+  filter(n >= 20, grepl("run|pass", play_call)) %>%
+  group_by(play_call) %>%
+  slice_min(yards, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+\newpage
+
+# Optimal play model
+
+```{r model-settings}
+train_years <- 2015:2024
+test_years  <- 2025:2026
+min_plays   <- 30
+min_share   <- 0.05
+shrink      <- 50
+```
+
+```{r model-value}
+no_target <- filter(pbp, qb_dropback == 1, is.na(pass_length), !is.na(down), !fake_punt)
+
+model_plays <- bind_rows(plays,
+                         mutate(no_target, play_call = "pass short"),
+                         mutate(no_target, play_call = "pass deep")) %>%
+  filter(season %in% c(train_years, test_years))
+rm(no_target)
+
+train <- filter(model_plays, season %in% train_years)
+sd_epa <- sd(train$epa, na.rm = TRUE)
+sd_wpa <- sd(train$wpa, na.rm = TRUE)
+
+score_play <- function(df) {
+  mutate(df, value = (1 - dop_off) * epa / sd_epa + dop_off * wpa / sd_wpa)
+}
+```
+
+## Expected result of each call in each situation
+
+```{r call-table}
+call_table <- train %>%
+  score_play() %>%
+  group_by(down, dist, field, dop_level, play_call) %>%
+  summarise(n = n(),
+            value = mean(value, na.rm = TRUE),
+            epa = mean(epa, na.rm = TRUE),
+            yards = mean(yards, na.rm = TRUE),
+            success = mean(success, na.rm = TRUE),
+            fg_range = mean(fg_range, na.rm = TRUE),
+            drive_scored = mean(drive_scored),
+            .groups = "drop_last") %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup() %>%
+  filter(n >= min_plays, share >= min_share)
+```
+
+## Team adjustments
+
+```{r adjustments}
+resid_plays <- model_plays %>%
+  filter(season == max(train_years)) %>%
+  score_play() %>%
+  inner_join(select(call_table, down, dist, field, dop_level, play_call, base = value),
+             by = c("down", "dist", "field", "dop_level", "play_call")) %>%
+  mutate(resid = value - base)
+
+off_adj <- resid_plays %>%
+  group_by(posteam, play_call) %>%
+  summarise(off_adj = sum(resid, na.rm = TRUE) / (n() + shrink), .groups = "drop")
+
+def_adj <- resid_plays %>%
+  group_by(defteam, play_call) %>%
+  summarise(def_adj = sum(resid, na.rm = TRUE) / (n() + shrink), .groups = "drop")
+rm(resid_plays); invisible(gc())
+```
+
+### Largest team offense adjustments {-}
+
+```{r adj-plot, fig.height=4.2}
+adj_extremes <- bind_rows(slice_max(off_adj, off_adj, n = 8), slice_min(off_adj, off_adj, n = 8))
+ggplot(adj_extremes, aes(off_adj, reorder(paste(posteam, play_call), off_adj), fill = off_adj > 0)) +
+  geom_col() +
+  scale_fill_manual(values = c("#2E6DA4", "#C0392B")) +
+  guides(fill = "none") +
+  labs(x = paste("Offense adjustment added to the base value,", max(train_years)), y = NULL)
+```
+
+## Best defensive look against each call
+
+```{r look-table}
+look_table <- train %>%
+  filter(!is.na(def_look)) %>%
+  score_play() %>%
+  group_by(down, dist, play_call, def_look) %>%
+  summarise(n = n(), value_allowed = mean(value, na.rm = TRUE), .groups = "drop") %>%
+  filter(n >= min_plays) %>%
+  group_by(down, dist, play_call) %>%
+  slice_min(value_allowed, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(down, dist, play_call, best_defense = def_look)
+```
+
+## Recommend a play
+
+```{r recommend}
+recommend <- function(situations) {
+  situations %>%
+    inner_join(call_table, by = c("down", "dist", "field", "dop_level"),
+               relationship = "many-to-many") %>%
+    left_join(off_adj, by = c("posteam", "play_call")) %>%
+    left_join(def_adj, by = c("defteam", "play_call")) %>%
+    left_join(look_table, by = c("down", "dist", "play_call")) %>%
+    mutate(score = value + coalesce(off_adj, 0) + coalesce(def_adj, 0))
+}
+```
+
+```{r ideal-play}
+ideal_play <- function(posteam, defteam, down, ydstogo, yardline_100, dop) {
+  tibble(posteam, defteam, down,
+         dist = dist_bin(ydstogo), field = field_bin(yardline_100), dop_level = dop_bin(dop)) %>%
+    recommend() %>%
+    arrange(desc(score)) %>%
+    transmute(posteam, defteam, play_call,
+              score = round(score, 3),
+              est_epa = round(epa, 2),
+              est_yards = round(yards, 1),
+              success_pct = round(100 * success),
+              fg_range_pct = round(100 * fg_range),
+              drive_scored_pct = round(100 * drive_scored),
+              called_pct = round(100 * share),
+              best_defense)
+}
+
+dop_lookup <- function(score_diff, seconds_left) {
+  pbp %>%
+    filter(score_differential == score_diff, abs(game_seconds_remaining - seconds_left) <= 60) %>%
+    summarise(dop = mean(dop_off, na.rm = TRUE)) %>%
+    pull(dop)
+}
+```
+
+### KC vs. BUF: 3rd & 4 at the opponent 45, low DoP {-}
+
+```{r ideal}
+ex1 <- ideal_play("KC", "BUF", down = 3, ydstogo = 4, yardline_100 = 45, dop = 0.1)
+ex2 <- ideal_play("BAL", "PIT", down = 4, ydstogo = 10, yardline_100 = 80, dop = 0.05)
+ex3 <- ideal_play("DET", "GB", down = 4, ydstogo = 3, yardline_100 = 25, dop = dop_lookup(-4, 60))
+
+ex3
+```
+\newpage
+
+# How accurate is the play calling?
+
+```{r eval-build}
+test <- filter(plays, season %in% test_years, !is.na(dop_level))
+
+picks <- test %>%
+  select(game_id, play_id, posteam, defteam, down, dist, field, dop_level) %>%
+  recommend() %>%
+  group_by(game_id, play_id) %>%
+  slice_max(score, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(game_id, play_id, recommended = play_call, rec_success = success)
+
+results <- test %>%
+  score_play() %>%
+  inner_join(picks, by = c("game_id", "play_id")) %>%
+  left_join(select(call_table, down, dist, field, dop_level, play_call,
+                   pred_success = success, pred_epa = epa),
+            by = c("down", "dist", "field", "dop_level", "play_call")) %>%
+  mutate(followed = play_call == recommended)
+
+rm(plays); invisible(gc())
+```
+
+### Model agreement and prediction accuracy {-}
+
+```{r eval-overall}
+results %>%
+  summarise(plays = n(),
+            agreement_pct = 100 * mean(followed),
+            brier = mean((pred_success - success)^2, na.rm = TRUE),
+            epa_cor = cor(pred_epa, epa, use = "complete.obs"))
+```
+
+### Results when the model's call was followed {-}
+
+```{r eval-followed}
+followed_tab <- results %>%
+  group_by(followed) %>%
+  summarise(plays = n(),
+            epa = mean(epa, na.rm = TRUE),
+            success = mean(success, na.rm = TRUE),
+            value = mean(value, na.rm = TRUE))
+followed_tab
+```
+
+### Mean EPA by down, followed vs. not followed {-}
+
+```{r eval-down}
+followed_down <- results %>%
+  group_by(down, followed) %>%
+  summarise(epa = mean(epa, na.rm = TRUE), plays = n(), .groups = "drop")
+
+followed_down %>%
+  select(-plays) %>%
+  pivot_wider(names_from = followed, names_prefix = "followed_", values_from = epa)
+```
+
+### Followed vs. not followed: overall and by down {-}
+
+```{r eval-plot, fig.height=3.6}
+p1 <- followed_tab %>%
+  pivot_longer(c(epa, success, value)) %>%
+  ggplot(aes(followed, value, fill = followed)) +
+  geom_col() +
+  facet_wrap(~name, scales = "free_y") +
+  scale_fill_manual(values = c("grey60", "#C0392B")) +
+  guides(fill = "none") +
+  labs(x = "Coach made the model's call", y = NULL)
+p2 <- ggplot(followed_down, aes(factor(down), epa, fill = followed)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = 0, color = "grey40") +
+  scale_fill_manual(values = c("grey60", "#C0392B")) +
+  labs(x = "Down", y = "Mean EPA", fill = "Followed")
+p1 + p2 + plot_layout(widths = c(3, 2))
+```
+
+### Calibration: predicted vs. actual success rate {-}
+
+```{r calib}
+calib <- results %>%
+  filter(!is.na(pred_success)) %>%
+  mutate(bin = cut(pred_success, seq(0, 1, 0.1))) %>%
+  group_by(bin) %>%
+  summarise(predicted = mean(pred_success), actual = mean(success, na.rm = TRUE), plays = n())
+
+calib
+```
+
+```{r calib-plot, fig.height=4.5, fig.width=5}
+ggplot(calib, aes(predicted, actual)) +
+  geom_abline(linetype = 2, color = "grey60") +
+  geom_line() +
+  geom_point(aes(size = plays)) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted success", y = "Actual success")
+```
+
+\newpage
+
+# Random forest
+
+```{r rf-prep}
+rf_vars <- c("down", "ydstogo", "yardline_100", "game_seconds_remaining",
+             "score_differential", "dop_off", "posteam_timeouts_remaining",
+             "shotgun", "no_huddle", "spread_line", "div_game",
+             "roof", "temp", "wind", "play_call", "posteam", "defteam")
+
+rf_prep <- function(df) {
+  df %>%
+    score_play() %>%
+    mutate(spread_line = if_else(posteam_type == "home", spread_line, -spread_line),
+           temp = coalesce(temp, 70), wind = coalesce(wind, 0)) %>%
+    select(game_id, play_id, dist, field, dop_level, value, all_of(rf_vars)) %>%
+    na.omit()
+}
+
+set.seed(1)
+rf_train <- slice_sample(rf_prep(train), n = 100000)
+rf_test  <- rf_prep(filter(model_plays, season %in% test_years))
+
+rm(model_plays, train); invisible(gc())
+```
+
+### Random forest fit {-}
+
+```{r rf-fit}
+rf <- ranger(value ~ ., data = select(rf_train, value, all_of(rf_vars)),
+             num.trees = 300, min.node.size = 50,
+             importance = "permutation", respect.unordered.factors = "order",
+             seed = 1)
+rf
+```
+
+## Influence of each variable
+
+### Random forest variable importance {-}
+
+```{r rf-importance}
+importance_tbl <- tibble(variable = names(rf$variable.importance),
+                         importance = rf$variable.importance) %>%
+  arrange(desc(importance))
+
+importance_tbl
+```
+
+```{r rf-importance-plot}
+ggplot(importance_tbl, aes(reorder(variable, importance), importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(x = NULL, y = "Permutation importance")
+```
+
+```{r pdp}
+pdp <- function(var, n = 20) {
+  d <- slice_sample(rf_train, n = 2000)
+  grid <- seq(min(rf_train[[var]]), max(rf_train[[var]]), length.out = n)
+  tibble(variable = var, x = grid,
+         value = sapply(grid, function(g) { d[[var]] <- g; mean(predict(rf, d)$predictions) }))
+}
+
+set.seed(1)
+pd <- bind_rows(lapply(c("dop_off", "yardline_100", "ydstogo",
+                         "score_differential", "game_seconds_remaining"), pdp))
+```
+
+### Average predicted value by play call {-}
+
+```{r rf-calls}
+set.seed(1)
+d <- slice_sample(rf_train, n = 2000)
+
+call_effect <- sapply(unique(rf_train$play_call), function(call) {
+  d$play_call <- call
+  mean(predict(rf, d)$predictions)
+}) %>%
+  sort(decreasing = TRUE)
+call_effect
+```
+### Test-season prediction error {-}
+
+```{r rf-test}
+rf_test <- rf_test %>%
+  mutate(rf_pred = predict(rf, rf_test)$predictions) %>%
+  left_join(select(call_table, down, dist, field, dop_level, play_call, table_pred = value),
+            by = c("down", "dist", "field", "dop_level", "play_call"))
+
+rf_scores <- rf_test %>%
+  filter(!is.na(table_pred)) %>%
+  summarise(plays = n(),
+            rf_rmse = sqrt(mean((value - rf_pred)^2)),
+            table_rmse = sqrt(mean((value - table_pred)^2)),
+            guess_rmse = sqrt(mean((value - mean(rf_train$value))^2)),
+            rf_cor = cor(value, rf_pred),
+            table_cor = cor(value, table_pred))
+rf_scores
+```
+
+### Prediction error by method and forest calibration {-}
+
+```{r rf-test-plot, fig.height=3.8}
+p1 <- rf_scores %>%
+  select(rf_rmse, table_rmse, guess_rmse) %>%
+  pivot_longer(everything()) %>%
+  mutate(name = recode(name, rf_rmse = "Random forest", table_rmse = "Situation table", guess_rmse = "Guess the average")) %>%
+  ggplot(aes(value, reorder(name, -value))) +
+  geom_col(fill = c("#C0392B", "grey50", "grey75")) +
+  coord_cartesian(xlim = c(min(rf_scores$rf_rmse, rf_scores$table_rmse) * 0.95, rf_scores$guess_rmse * 1.01)) +
+  labs(x = "RMSE on test seasons (lower is better)", y = NULL)
+
+p2 <- rf_test %>%
+  mutate(bin = ntile(rf_pred, 10)) %>%
+  group_by(bin) %>%
+  summarise(predicted = mean(rf_pred), actual = mean(value)) %>%
+  ggplot(aes(predicted, actual)) +
+  geom_abline(linetype = 2, color = "grey60") +
+  geom_line() + geom_point() +
+  labs(x = "Forest prediction (decile mean)", y = "Actual value (mean)")
+p1 + p2
+```
+
+## Random forest play picks
+
+```{r rf-rank}
+rf_rank <- function(rows) {
+  rows %>%
+    select(-play_call) %>%
+    distinct(game_id, play_id, .keep_all = TRUE) %>%
+    inner_join(select(call_table, down, dist, field, dop_level, play_call),
+               by = c("down", "dist", "field", "dop_level"), relationship = "many-to-many") %>%
+    mutate(rf_value = predict(rf, .)$predictions)
+}
+
+rf_picks <- rf_rank(rf_test) %>%
+  group_by(game_id, play_id) %>%
+  slice_max(rf_value, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(game_id, play_id, rf_pick = play_call)
+```
+
+### Agreement between coaches, the situation table and the forest {-}
+
+```{r rf-check}
+rf_check <- rf_test %>%
+  distinct(game_id, play_id, .keep_all = TRUE) %>%
+  inner_join(rf_picks, by = c("game_id", "play_id")) %>%
+  left_join(select(picks, game_id, play_id, table_pick = recommended), by = c("game_id", "play_id"))
+
+rf_check %>%
+  summarise(coach_vs_rf_pct = 100 * mean(play_call == rf_pick),
+            table_vs_rf_pct = 100 * mean(table_pick == rf_pick, na.rm = TRUE))
+
+rf_followed <- rf_check %>%
+  group_by(followed_rf = play_call == rf_pick) %>%
+  summarise(plays = n(), value = mean(value), .groups = "drop")
+rf_followed
+```
+
+# Game-winner model
+
+```{r gm-settings}
+gm_first_window <- first_season
+gm_first_season <- 2007
+gm_window       <- 15
+gm_train_years  <- 2007:2025
+gm_valid_years  <- 2023:2025
+gm_sim_season   <- 2026
+gm_n_sims       <- 10000
+```
+
+## Team stats for every game
+
+```{r gm-team-game}
+gm_sched <- load_schedules() %>%
+  filter(season >= gm_first_window) %>%
+  mutate(home_team = clean_team_abbrs(home_team), away_team = clean_team_abbrs(away_team),
+         gameday = as.Date(gameday))
+
+off_play <- quote(play_type %in% c("run", "pass") & !fake_punt & coalesce(two_point_attempt, 0) == 0)
+
+off_game <- pbp %>%
+  filter(season >= gm_first_window, !is.na(posteam)) %>%
+  mutate(op = !!off_play) %>%
+  group_by(game_id, team = posteam) %>%
+  summarise(
+    plays      = sum(op),
+    yds        = sum(if_else(op, yards_gained, 0), na.rm = TRUE),
+    yds_sq     = sum(if_else(op, yards_gained^2, 0), na.rm = TRUE),
+    epa_sum    = sum(if_else(op, epa, 0), na.rm = TRUE),
+    succ       = sum(if_else(op, success, 0), na.rm = TRUE),
+    dop_sum    = sum(if_else(op, dop_off, 0), na.rm = TRUE),
+    passes     = sum(op & play_type == "pass", na.rm = TRUE),
+    runs       = sum(op & play_type == "run", na.rm = TRUE),
+    gun        = sum(op & shotgun == 1, na.rm = TRUE),
+    nohuddle   = sum(op & no_huddle == 1, na.rm = TRUE),
+    dropbacks  = sum(op & qb_dropback == 1, na.rm = TRUE),
+    sacks      = sum(op & sack == 1, na.rm = TRUE),
+    third_att  = sum(third_down_converted == 1 | third_down_failed == 1, na.rm = TRUE),
+    third_conv = sum(third_down_converted == 1, na.rm = TRUE),
+    ints       = sum(interception == 1, na.rm = TRUE),
+    fum_lost   = sum(op & fumble_lost == 1, na.rm = TRUE),
+    punts      = sum(play_type == "punt", na.rm = TRUE),
+    punt_tb    = sum(play_type == "punt" & touchback == 1, na.rm = TRUE),
+    fga        = sum(play_type == "field_goal", na.rm = TRUE),
+    fgm        = sum(play_type == "field_goal" & field_goal_result == "made", na.rm = TRUE),
+    fg_dist    = sum(if_else(play_type == "field_goal", kick_distance, 0), na.rm = TRUE),
+    conv_att   = sum(play_type == "extra_point" | coalesce(two_point_attempt, 0) == 1, na.rm = TRUE),
+    conv_made  = sum(extra_point_result %in% "good" | two_point_conv_result %in% "success"),
+    .groups = "drop")
+
+punt_ret <- pbp %>%
+  filter(season >= gm_first_window, play_type == "punt", punt_blocked == 0,
+         touchback == 0, punt_fair_catch == 0, !punt_downed %in% 1,
+         !punt_out_of_bounds %in% 1, !punt_in_endzone %in% 1) %>%
+  group_by(game_id, team = defteam) %>%
+  summarise(pr_n = n(), pr_yds = sum(return_yards, na.rm = TRUE), .groups = "drop")
+
+tds <- pbp %>%
+  filter(season >= gm_first_window, touchdown == 1, !is.na(td_team)) %>%
+  distinct(game_id, play_id, td_team) %>%
+  count(game_id, team = td_team, name = "tds")
+
+team_game <- bind_rows(
+  transmute(gm_sched, game_id, season, week, game_type, gameday, location, team = home_team, opp = away_team,
+            is_home = 1, pts = home_score, pts_allowed = away_score, rest = home_rest, opp_rest = away_rest),
+  transmute(gm_sched, game_id, season, week, game_type, gameday, location, team = away_team, opp = home_team,
+            is_home = 0, pts = away_score, pts_allowed = home_score, rest = away_rest, opp_rest = home_rest)
+) %>%
+  mutate(played = !is.na(pts),
+         win = case_when(pts > pts_allowed ~ 1, pts < pts_allowed ~ 0, played ~ 0.5)) %>%
+  left_join(off_game, by = c("game_id", "team")) %>%
+  left_join(punt_ret, by = c("game_id", "team")) %>%
+  left_join(tds, by = c("game_id", "team")) %>%
+  left_join(off_game %>% select(game_id, opp = team, d_plays = plays, d_yds = yds, d_yds_sq = yds_sq,
+                                d_epa_sum = epa_sum, d_succ = succ, d_passes = passes, d_runs = runs,
+                                d_dropbacks = dropbacks, d_sacks = sacks, d_third_att = third_att,
+                                d_third_conv = third_conv, d_int = ints, d_fum = fum_lost),
+            by = c("game_id", "opp")) %>%
+  left_join(punt_ret %>% select(game_id, opp = team, d_pr_n = pr_n, d_pr_yds = pr_yds), by = c("game_id", "opp")) %>%
+  left_join(tds %>% select(game_id, opp = team, d_tds = tds), by = c("game_id", "opp"))
+
+count_cols <- c("win", "pts", "pts_allowed", "plays", "yds", "yds_sq", "epa_sum", "succ", "dop_sum",
+                "passes", "runs", "gun", "nohuddle", "dropbacks", "sacks", "third_att", "third_conv",
+                "ints", "fum_lost", "punts", "punt_tb", "fga", "fgm", "fg_dist", "conv_att", "conv_made",
+                "pr_n", "pr_yds", "tds", "d_plays", "d_yds", "d_yds_sq", "d_epa_sum", "d_succ",
+                "d_passes", "d_runs", "d_dropbacks", "d_sacks", "d_third_att", "d_third_conv",
+                "d_int", "d_fum", "d_pr_n", "d_pr_yds", "d_tds")
+
+team_game <- team_game %>%
+  mutate(across(all_of(setdiff(count_cols, c("win", "pts", "pts_allowed"))),
+                ~ if_else(played, coalesce(.x, 0), NA_real_)))
+rm(off_game, punt_ret, tds)
+```
+
+## The 15-game profile
+
+```{r gm-features}
+make_features <- function(w) {
+  w %>%
+    mutate(
+      win_rate           = win / games,
+      pts_pg             = pts / games,
+      pts_allowed_pg     = pts_allowed / games,
+      ypp                = yds / plays,
+      ypp_allowed        = d_yds / d_plays,
+      epa_play           = epa_sum / plays,
+      epa_allowed        = d_epa_sum / d_plays,
+      ypp_sd             = sqrt(pmax(yds_sq / plays - ypp^2, 0)),
+      ypp_sd_allowed     = sqrt(pmax(d_yds_sq / d_plays - ypp_allowed^2, 0)),
+      passes_pg          = passes / games,
+      runs_pg            = runs / games,
+      passes_allowed_pg  = d_passes / games,
+      runs_allowed_pg    = d_runs / games,
+      punts_pg           = punts / games,
+      shotgun_rate       = gun / plays,
+      under_center_rate  = 1 - shotgun_rate,
+      no_huddle_rate     = nohuddle / plays,
+      dop_avg            = dop_sum / plays,
+      success_rate       = succ / plays,
+      success_allowed    = d_succ / d_plays,
+      int_pg             = ints / games,
+      fumbles_pg         = fum_lost / games,
+      takeaways_pg       = (d_int + d_fum) / games,
+      punt_tb_rate       = punt_tb / pmax(punts, 1),
+      punt_ret_avg       = pr_yds / pmax(pr_n, 1),
+      punt_ret_allowed   = d_pr_yds / pmax(d_pr_n, 1),
+      fg_pct             = fgm / pmax(fga, 1),
+      fg_dist_avg        = fg_dist / pmax(fga, 1),
+      td_pg              = tds / games,
+      td_allowed_pg      = d_tds / games,
+      conv_pct           = conv_made / pmax(conv_att, 1),
+      sack_rate          = sacks / pmax(dropbacks, 1),
+      sack_rate_def      = d_sacks / pmax(d_dropbacks, 1),
+      third_down_pct     = third_conv / pmax(third_att, 1),
+      third_down_allowed = d_third_conv / pmax(d_third_att, 1)
+    )
+}
+
+gm_feats <- c("win_rate", "pts_pg", "pts_allowed_pg", "ypp", "ypp_allowed", "epa_play", "epa_allowed",
+              "ypp_sd", "ypp_sd_allowed", "passes_pg", "runs_pg", "passes_allowed_pg", "runs_allowed_pg",
+              "punts_pg", "shotgun_rate", "under_center_rate", "no_huddle_rate", "dop_avg",
+              "success_rate", "success_allowed", "int_pg", "fumbles_pg", "takeaways_pg",
+              "punt_tb_rate", "punt_ret_avg", "punt_ret_allowed", "fg_pct", "fg_dist_avg",
+              "td_pg", "td_allowed_pg", "conv_pct", "sack_rate", "sack_rate_def",
+              "third_down_pct", "third_down_allowed")
+gm_model_feats <- setdiff(gm_feats, "under_center_rate")
+std_feats <- paste0("std_", gm_model_feats)
+
+std_season <- function(df, ref = df) {
+  stats <- ref %>%
+    group_by(season) %>%
+    summarise(across(all_of(gm_feats), list(m = ~ mean(.x, na.rm = TRUE), s = ~ sd(.x, na.rm = TRUE))),
+              .groups = "drop")
+  df <- left_join(df, stats, by = "season")
+  for (f in gm_feats) {
+    df[[paste0("std_", f)]] <- coalesce((df[[f]] - df[[paste0(f, "_m")]]) / df[[paste0(f, "_s")]], 0)
+  }
+  select(df, -ends_with("_m"), -ends_with("_s"))
+}
+
+roll_prev <- function(x, k) {
+  cs <- cumsum(coalesce(x, 0))
+  lag(cs, 1, default = 0) - lag(cs, k + 1, default = 0)
+}
+
+team_roll <- team_game %>%
+  filter(played) %>%
+  arrange(team, gameday) %>%
+  group_by(team) %>%
+  mutate(result = win,
+         games = pmin(row_number() - 1, gm_window),
+         across(all_of(count_cols), ~ roll_prev(.x, gm_window))) %>%
+  ungroup() %>%
+  make_features() %>%
+  filter(season >= gm_first_season) %>%
+  std_season()
+
+to_matchups <- function(tr) {
+  me  <- select(tr, game_id, season, week, game_type, location, team, opp, is_home, result, rest, opp_rest, all_of(std_feats))
+  you <- select(tr, game_id, opp = team, all_of(std_feats))
+  out <- inner_join(me, you, by = c("game_id", "opp"), suffix = c("", ".opp"))
+  for (f in std_feats) out[[f]] <- out[[f]] - out[[paste0(f, ".opp")]]
+  out %>%
+    mutate(home = case_when(location == "Neutral" ~ 0, is_home == 1 ~ 1, TRUE ~ -1),
+           rest_diff = coalesce(rest - opp_rest, 0)) %>%
+    select(game_id, season, week, game_type, team, opp, win = result, home, rest_diff, all_of(std_feats))
+}
+gm_x <- c("home", "rest_diff", std_feats)
+
+matchups <- filter(to_matchups(team_roll), win != 0.5)
+```
+
+### Win rate when a team has the higher standardized value {-}
+
+```{r gm-feature-check, fig.height=5.2}
+train_rows <- filter(matchups, season %in% gm_train_years)
+feat_signal <- tibble(variable = std_feats) %>%
+  rowwise() %>%
+  mutate(win_pct_when_higher = mean(train_rows$win[train_rows[[variable]] > 0])) %>%
+  ungroup() %>%
+  mutate(variable = sub("^std_", "", variable))
+
+ggplot(feat_signal, aes(win_pct_when_higher, reorder(variable, win_pct_when_higher),
+                        fill = win_pct_when_higher > 0.5)) +
+  geom_col() +
+  geom_vline(xintercept = 0.5, linetype = 2) +
+  coord_cartesian(xlim = c(0.35, 0.7)) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("#2E6DA4", "#C0392B")) +
+  guides(fill = "none") +
+  labs(x = "How often the team with the higher standardized value won (training seasons)", y = NULL)
+```
+
+## UMAP of the standardized team variables
+
+```{r gm-team-umap}
+gm_playoff_teams <- gm_sched %>%
+  filter(game_type != "REG") %>%
+  select(season, home_team, away_team) %>%
+  pivot_longer(-season, values_to = "team") %>%
+  distinct(season, team) %>%
+  mutate(made_playoffs = TRUE)
+
+team_season_std <- team_game %>%
+  filter(played, game_type == "REG", season >= gm_first_season) %>%
+  group_by(team, season) %>%
+  summarise(games = n(), across(all_of(count_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop") %>%
+  make_features() %>%
+  std_season() %>%
+  left_join(gm_playoff_teams, by = c("season", "team")) %>%
+  mutate(made_playoffs = case_when(season == gm_sim_season ~ "season in progress",
+                                   made_playoffs %in% TRUE ~ "made playoffs",
+                                   TRUE ~ "missed playoffs"))
+set.seed(1)
+team_std_emb <- umap(as.matrix(team_season_std[std_feats]), n_neighbors = 15, min_dist = 0.1)
+team_season_std <- mutate(team_season_std, umap1 = team_std_emb[, 1], umap2 = team_std_emb[, 2])
+```
+
+```{r gm-sb-winners}
+gm_sb_winners <- gm_sched %>%
+  filter(game_type == "SB", !is.na(result)) %>%
+  transmute(season,
+            team = if_else(home_score > away_score, home_team, away_team),
+            sb_winner = TRUE)
+
+team_season_std <- team_season_std %>%
+  select(-any_of("sb_winner")) %>%
+  left_join(gm_sb_winners, by = c("season", "team")) %>%
+  mutate(sb_winner = coalesce(sb_winner, FALSE))
+```
+
+### Team-season map: playoff teams and Super Bowl champions {-}
+
+```{r gm-team-umap-labels, fig.height=6.5}
+ggplot(team_season_std, aes(umap1, umap2, label = sprintf("%s %02d", team, season %% 100))) +
+  geom_text(data = filter(team_season_std, !sb_winner), aes(color = made_playoffs), size = 2) +
+  geom_text(data = filter(team_season_std, sb_winner),
+            color = "#1E8449", fontface = "bold", size = 2.6) +
+  scale_color_manual(values = c("made playoffs" = "#C0392B", "missed playoffs" = "grey55",
+                                "season in progress" = "#2E6DA4")) +
+  labs(color = NULL, caption = "Bold green = Super Bowl champion")
+```
+
+### Team-season map colored by standardized win rate {-}
+
+```{r gm-team-umap-win, fig.height=4.2}
+ggplot(team_season_std, aes(umap1, umap2, color = std_win_rate)) +
+  geom_point(size = 1.4) +
+  scale_color_gradient2(low = "#2E6DA4", mid = "grey90", high = "#C0392B", limits = c(-2.5, 2.5), oob = scales::squish) +
+  labs(color = "std win rate")
+```
+
+### Team-season map colored by each standardized variable {-}
+
+```{r gm-team-umap-facets, fig.height=9.5}
+team_season_std %>%
+  select(team, season, umap1, umap2, all_of(std_feats)) %>%
+  pivot_longer(all_of(std_feats), names_to = "variable", values_to = "z") %>%
+  mutate(variable = sub("^std_", "", variable)) %>%
+  ggplot(aes(umap1, umap2, color = z)) +
+  geom_point(size = 0.35) +
+  facet_wrap(~variable, ncol = 7) +
+  scale_color_gradient2(low = "#2E6DA4", mid = "grey92", high = "#C0392B", limits = c(-2, 2), oob = scales::squish) +
+  theme(axis.text = element_blank(), strip.text = element_text(size = 7), panel.grid = element_blank()) +
+  labs(x = NULL, y = NULL, color = "SDs from\nseason avg")
+```
+
+## Choosing the model
+
+### Model comparison on 2023-2025 games {-}
+
+```{r gm-fit}
+fit_gm <- function(df, type) {
+  X <- as.matrix(df[gm_x]); y <- df$win
+  folds <- as.integer(factor(df$season))
+  switch(type,
+    logistic = glm(win ~ ., family = binomial, data = df[c("win", gm_x)]),
+    lasso    = cv.glmnet(X, y, family = "binomial", alpha = 1, foldid = folds),
+    ridge    = cv.glmnet(X, y, family = "binomial", alpha = 0, foldid = folds),
+    forest   = ranger(factor(win) ~ ., data = df[c("win", gm_x)], probability = TRUE,
+                      num.trees = 500, min.node.size = 25, importance = "permutation", seed = 1))
+}
+
+predict_gm <- function(fit, df) {
+  if (inherits(fit, "glm"))       return(unname(predict(fit, df, type = "response")))
+  if (inherits(fit, "cv.glmnet")) return(as.numeric(predict(fit, as.matrix(df[gm_x]), s = "lambda.min", type = "response")))
+  predict(fit, df)$predictions[, "1"]
+}
+
+game_probs <- function(fit, df) {
+  df %>%
+    mutate(p_raw = predict_gm(fit, df)) %>%
+    group_by(game_id) %>%
+    mutate(p = (p_raw + (1 - rev(p_raw))) / 2) %>%
+    ungroup() %>%
+    filter(home >= 0) %>%
+    filter(!duplicated(game_id))
+}
+
+score_probs <- function(g) {
+  r <- rank(g$p); n1 <- sum(g$win == 1); n0 <- sum(g$win == 0)
+  tibble(games    = nrow(g),
+         accuracy = mean((g$p > 0.5) == (g$win == 1)),
+         log_loss = -mean(g$win * log(g$p) + (1 - g$win) * log(1 - g$p)),
+         brier    = mean((g$p - g$win)^2),
+         auc      = (sum(r[g$win == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0))
+}
+
+gm_types <- c("logistic", "lasso", "ridge", "forest")
+gm_fit_part <- filter(matchups, season %in% setdiff(gm_train_years, gm_valid_years))
+gm_valid    <- filter(matchups, season %in% gm_valid_years)
+
+gm_compare <- bind_rows(lapply(gm_types, function(t)
+  score_probs(game_probs(fit_gm(gm_fit_part, t), gm_valid)) %>% mutate(model = t, .before = 1)))
+
+valid_games <- gm_valid %>% filter(home >= 0) %>% filter(!duplicated(game_id)) %>%
+  left_join(select(gm_sched, game_id, spread_line), by = "game_id")
+gm_baselines <- tibble(model = c("always pick home team", "always pick betting favorite"),
+                       accuracy = c(mean(valid_games$win[valid_games$home == 1]),
+                                    mean((valid_games$spread_line > 0) == (valid_games$win == 1), na.rm = TRUE)))
+gm_compare
+gm_baselines
+```
+
+```{r gm-compare-plot, fig.height=3.4}
+bind_rows(gm_compare, gm_baselines) %>%
+  select(model, accuracy, log_loss) %>%
+  pivot_longer(-model) %>%
+  filter(!is.na(value)) %>%
+  mutate(name = recode(name, accuracy = "Accuracy (higher is better)", log_loss = "Log loss (lower is better)"),
+         chosen = model == gm_compare$model[which.min(gm_compare$log_loss)]) %>%
+  ggplot(aes(value, reorder(model, value), fill = chosen)) +
+  geom_col() +
+  geom_text(aes(label = sprintf("%.3f", value)), hjust = 1.1, color = "white", size = 3) +
+  facet_wrap(~name, scales = "free_x") +
+  scale_fill_manual(values = c(`FALSE` = "grey60", `TRUE` = "#C0392B")) +
+  guides(fill = "none") +
+  labs(x = NULL, y = NULL)
+```
+
+### Final model on 2026 games played so far {-}
+
+```{r gm-final}
+gm_best_type <- gm_compare$model[which.min(gm_compare$log_loss)]
+gm_fit <- fit_gm(filter(matchups, season %in% gm_train_years), gm_best_type)
+gm_2026 <- game_probs(gm_fit, filter(matchups, season == gm_sim_season))
+bind_cols(tibble(model = gm_best_type, trained_on = "2007-2025", tested_on = "2026 games played so far"),
+          score_probs(gm_2026))
+```
+
+### Game model weights {-}
+
+```{r gm-coefs, fig.height=5.4}
+gm_weights <- if (inherits(gm_fit, "cv.glmnet")) {
+  cf <- coef(gm_fit, s = "lambda.min"); tibble(variable = rownames(cf), weight = as.numeric(cf))
+} else if (inherits(gm_fit, "glm")) {
+  tibble(variable = names(coef(gm_fit)), weight = unname(coef(gm_fit)))
+} else {
+  tibble(variable = names(gm_fit$variable.importance), weight = gm_fit$variable.importance)
+}
+gm_weights <- gm_weights %>% filter(variable != "(Intercept)") %>% mutate(variable = sub("^std_", "", variable))
+
+ggplot(gm_weights, aes(weight, reorder(variable, weight), fill = weight > 0)) +
+  geom_col() +
+  geom_vline(xintercept = 0, color = "grey40") +
+  scale_fill_manual(values = c("#2E6DA4", "#C0392B")) +
+  guides(fill = "none") +
+  labs(x = if (inherits(gm_fit, "ranger")) "Permutation importance" else "Model weight (change in log-odds per 1 SD advantage)",
+       y = NULL)
+```
+
+### 2026 calibration and weekly accuracy {-}
+
+```{r gm-2026-check, fig.height=3.8}
+p1 <- gm_2026 %>%
+  mutate(bin = cut(p, seq(0, 1, 0.1))) %>%
+  group_by(bin) %>%
+  summarise(predicted = mean(p), actual = mean(win), games = n()) %>%
+  ggplot(aes(predicted, actual)) +
+  geom_abline(linetype = 2, color = "grey60") +
+  geom_line() + geom_point(aes(size = games)) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted home win chance", y = "Home team actually won", size = "Games")
+p2 <- gm_2026 %>%
+  group_by(week) %>%
+  summarise(accuracy = mean((p > 0.5) == (win == 1)), games = n()) %>%
+  ggplot(aes(week, accuracy)) +
+  geom_hline(yintercept = 0.5, linetype = 2, color = "grey60") +
+  geom_col(fill = "grey55") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(x = "2026 week", y = "Games called correctly")
+p1 + p2 + plot_layout(widths = c(1, 1.4))
+```
+
+\newpage
+
+# 2026 playoff and Super Bowl simulation
+
+```{r gm-sim-setup}
+gm_teams <- load_teams() %>%
+  select(team = team_abbr, conf = team_conf, division = team_division) %>%
+  arrange(team)
+tm <- gm_teams$team
+
+gm_now <- team_game %>%
+  filter(played) %>%
+  arrange(team, gameday) %>%
+  group_by(team) %>%
+  slice_tail(n = gm_window) %>%
+  summarise(games = n(), across(all_of(count_cols), ~ sum(.x, na.rm = TRUE)), .groups = "drop") %>%
+  mutate(season = gm_sim_season) %>%
+  make_features() %>%
+  std_season(ref = filter(team_roll, season == gm_sim_season)) %>%
+  arrange(match(team, tm))
+
+pair_probs <- function(home) {
+  g <- expand.grid(a = seq_along(tm), b = seq_along(tm))
+  df <- as.data.frame(as.matrix(gm_now[g$a, std_feats]) - as.matrix(gm_now[g$b, std_feats]))
+  df$home <- home; df$rest_diff <- 0
+  matrix(predict_gm(gm_fit, df), length(tm), dimnames = list(tm, tm))
+}
+P_home    <- (pair_probs(1) + 1 - t(pair_probs(-1))) / 2
+P_neutral <- (pair_probs(0) + 1 - t(pair_probs(0))) / 2
+
+gm_rating <- tibble(team = tm, rating = (rowSums(P_neutral) - diag(P_neutral)) / (length(tm) - 1)) %>%
+  left_join(gm_teams, by = "team")
+
+gm_left <- gm_sched %>%
+  filter(season == gm_sim_season, game_type == "REG", is.na(result)) %>%
+  mutate(h = match(home_team, tm), a = match(away_team, tm))
+side <- function(sign) {
+  df <- as.data.frame(sign * (as.matrix(gm_now[gm_left$h, std_feats]) - as.matrix(gm_now[gm_left$a, std_feats])))
+  df$home <- sign * if_else(gm_left$location == "Neutral", 0, 1)
+  df$rest_diff <- sign * coalesce(gm_left$home_rest - gm_left$away_rest, 0)
+  df
+}
+gm_left$p_home <- (predict_gm(gm_fit, side(1)) + 1 - predict_gm(gm_fit, side(-1))) / 2
+
+gm_record <- team_game %>%
+  filter(season == gm_sim_season, game_type == "REG", played) %>%
+  group_by(team) %>%
+  summarise(w = sum(win == 1), l = sum(win == 0), t = sum(win == 0.5), .groups = "drop")
+cur_wins <- with(gm_record, (w + 0.5 * t)[match(tm, team)])
+```
+
+### 2026 season outlook {-}
+
+```{r gm-sim-run}
+set.seed(2026)
+home_won <- matrix(runif(nrow(gm_left) * gm_n_sims), nrow(gm_left)) < gm_left$p_home
+H <- outer(gm_left$h, seq_along(tm), "==") * 1
+A <- outer(gm_left$a, seq_along(tm), "==") * 1
+sim_wins <- cur_wins + t(H) %*% home_won + t(A) %*% (!home_won)
+sim_key  <- sim_wins + matrix(runif(length(sim_wins), 0, 0.01), nrow(sim_wins))
+
+seed_conference <- function(key, conf_name) {
+  ci <- which(gm_teams$conf == conf_name)
+  dw <- sapply(split(ci, gm_teams$division[ci]), function(ix) ix[which.max(key[ix])])
+  dw <- dw[order(-key[dw])]
+  wc <- setdiff(ci, dw); wc <- wc[order(-key[wc])][1:3]
+  c(dw, wc)
+}
+
+play_game <- function(hi, lo, P) if (runif(1) < P[hi, lo]) hi else lo
+play_conf <- function(s) {
+  wc  <- c(play_game(s[2], s[7], P_home), play_game(s[3], s[6], P_home), play_game(s[4], s[5], P_home))
+  div <- c(s[1], wc); div <- div[order(match(div, s))]
+  cf  <- c(play_game(div[1], div[4], P_home), play_game(div[2], div[3], P_home))
+  cf  <- cf[order(match(cf, s))]
+  list(div = div, conf = cf, champ = play_game(cf[1], cf[2], P_home))
+}
+sim_bracket <- function(afc, nfc) {
+  a <- play_conf(afc); n <- play_conf(nfc)
+  list(div = c(a$div, n$div), conf = c(a$conf, n$conf), sb = c(a$champ, n$champ),
+       win = play_game(a$champ, n$champ, P_neutral))
+}
+tally <- function(res) {
+  share <- function(k) tabulate(unlist(lapply(res, `[[`, k)), length(tm)) / length(res)
+  tibble(team = tm, divisional = share("div"), conf_title_game = share("conf"),
+         super_bowl = share("sb"), champion = share("win"))
+}
+
+fields   <- lapply(seq_len(gm_n_sims), function(i)
+  list(afc = seed_conference(sim_key[, i], "AFC"), nfc = seed_conference(sim_key[, i], "NFC")))
+full_res <- lapply(fields, function(f) sim_bracket(f$afc, f$nfc))
+share_of <- function(pick) tabulate(unlist(lapply(fields, pick)), length(tm)) / gm_n_sims
+
+gm_outlook <- gm_teams %>%
+  mutate(record     = with(gm_record, paste0(w, "-", l, if_else(t > 0, paste0("-", t), "")))[match(team, gm_record$team)],
+         proj_wins  = rowMeans(sim_wins),
+         playoffs   = share_of(function(f) c(f$afc, f$nfc)),
+         div_title  = share_of(function(f) c(f$afc[1:4], f$nfc[1:4])),
+         top_seed   = share_of(function(f) c(f$afc[1], f$nfc[1])),
+         sb_win_all_sims = tally(full_res)$champion) %>%
+  left_join(select(gm_rating, team, rating), by = "team") %>%
+  arrange(conf, desc(playoffs), desc(proj_wins))
+gm_outlook
+```
+
+### 2026 power ratings {-}
+
+```{r gm-rating-plot, fig.height=5.2}
+ggplot(gm_rating, aes(rating, reorder(team, rating), fill = conf)) +
+  geom_col() +
+  geom_vline(xintercept = 0.5, linetype = 2) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(AFC = "#C0392B", NFC = "#2E6DA4")) +
+  labs(x = "Average chance to beat each other team on a neutral field", y = NULL, fill = NULL)
+```
+
+### Playoff, division and top-seed odds {-}
+
+```{r gm-playoff-plot, fig.height=5.6}
+gm_outlook %>%
+  select(team, conf, `Make playoffs` = playoffs, `Win division` = div_title, `Top seed (bye)` = top_seed) %>%
+  pivot_longer(-c(team, conf)) %>%
+  mutate(name = factor(name, levels = c("Make playoffs", "Win division", "Top seed (bye)"))) %>%
+  ggplot(aes(value, reorder(team, value), fill = name)) +
+  geom_col(position = "identity", alpha = 0.85, width = 0.8) +
+  facet_wrap(~conf, scales = "free_y") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("grey70", "#E59866", "#C0392B")) +
+  labs(x = paste("Share of", format(gm_n_sims, big.mark = ","), "simulated seasons"), y = NULL, fill = NULL)
+```
+
+## The projected bracket, played 10,000 times
+
+### Projected bracket odds {-}
+
+```{r gm-bracket}
+proj_field <- function(conf_name) {
+  o  <- filter(gm_outlook, conf == conf_name)
+  dw <- o %>% group_by(division) %>% slice_max(div_title, n = 1, with_ties = FALSE) %>% ungroup() %>% arrange(desc(proj_wins))
+  wc <- o %>% filter(!team %in% dw$team) %>% slice_max(playoffs, n = 3, with_ties = FALSE) %>% arrange(desc(proj_wins))
+  bind_rows(dw, wc) %>% mutate(seed = 1:7)
+}
+gm_field <- bind_rows(proj_field("AFC"), proj_field("NFC"))
+
+set.seed(1)
+fixed_res <- lapply(seq_len(gm_n_sims), function(i)
+  sim_bracket(match(gm_field$team[gm_field$conf == "AFC"], tm), match(gm_field$team[gm_field$conf == "NFC"], tm)))
+
+gm_bracket <- gm_field %>%
+  select(conf, seed, team, record, proj_wins) %>%
+  left_join(tally(fixed_res), by = "team") %>%
+  arrange(desc(champion))
+gm_bracket
+```
+
+### Projected bracket: chance to reach each round {-}
+
+```{r gm-bracket-plot, fig.height=4.6}
+gm_bracket %>%
+  mutate(label = paste0(team, " (", conf, " #", seed, ")"), order = champion) %>%
+  select(label, order, `Divisional round` = divisional, `Conference title game` = conf_title_game,
+         `Super Bowl` = super_bowl, `Win Super Bowl` = champion) %>%
+  pivot_longer(-c(label, order)) %>%
+  mutate(name = factor(name, levels = c("Divisional round", "Conference title game", "Super Bowl", "Win Super Bowl"))) %>%
+  ggplot(aes(name, reorder(label, order), fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = scales::percent(value, accuracy = 1)), size = 3) +
+  scale_fill_gradient(low = "grey97", high = "#C0392B", labels = scales::percent) +
+  labs(x = NULL, y = NULL, fill = NULL)
+```
+
+### Chance to win the Super Bowl {-}
+
+```{r gm-sb-plot, fig.height=4.6}
+gm_outlook %>%
+  select(team, conf, sb_win_all_sims) %>%
+  left_join(select(gm_bracket, team, seed, champion), by = "team") %>%
+  filter(sb_win_all_sims >= 0.005 | !is.na(champion)) %>%
+  pivot_longer(c(sb_win_all_sims, champion)) %>%
+  mutate(name = recode(name, champion = "Projected bracket (fixed field)",
+                       sb_win_all_sims = "Full season simulation (field can change)")) %>%
+  ggplot(aes(value, reorder(team, value), fill = name)) +
+  geom_col(position = "dodge") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("grey60", "#C0392B")) +
+  labs(x = "Chance to win the Super Bowl", y = NULL, fill = NULL) +
+  theme(legend.position = "bottom")
+```
 
