@@ -14,6 +14,29 @@ This project predicts the winner of Super Bowl LXI using data from the nflreadr 
 
 ## Will's Section: Plays
 
+
+#### Data Collection:
+- Pulled play-by-play data for every NFL season from 2006 through the current 2026 season using `nflreadr`, specifically looked at 2016 onwards as the pass varaible was added in the year 2016
+- Grouped plays into calls run left/middle/right, short/deep pass, punt, field goal and then removed fake punts, blocked punts, and botched snaps as those are unpredictable of a play to "call"
+- Built a "desperation" measure (DoP) from the offense's win probability and the share of game time used. This allows me to artificially create the urgency that often teams find when they are at the end of the game. Calculated from (1 - win probability)
+
+#### Methodology:
+- The Play value: Scored each play by combining standardized EPA (estimated points added) and WPA (win probability added). As DoP rises more weight shifts to WPA.
+- Situation table: Averaged play value by down, distance, field position, and DoP level (2015–2024), I only trained on models up through 2024. Then added a RFR (random forest regressor) to guess the best play given the variables explained earlier.
+- Random forest: Fit a forest on plays using score, time, spread, weather and teams. Then compared its test RMSE with the situation table's.
+- Game-winner model: Summarized each team's previous 15 games into 34 stats standardized within each season, this way we could have all the prediction stats before the game. Then used the difference between opponents. Compared logistic, LASSO, Ridge, and Random Forest on 2023–2025 games and kept the one with the lowest log loss. Trained these on the previous data, but figured its more accurate to test on the most recnt data. Still leaving out 2026
+- UMAP: Projected every team per season (2007–2026) onto two dimensions to group similar teams and highlight where playoff teams and Super Bowl champions fall. It was easy to see that there is a clear relationship to where super bowl champions reside, playoff teams and all others (super cool graph on this)
+- Simulation: Played out the rest of the 2026 season and the playoffs 10,000 times.
+
+#### Results:
+- Predicted success rates closely match actual success rates across the full range. We can see this as the calibration curve sits on the diagonal.
+- Deep passing showed the largest team effects. I have a graph on this that shows Green Bay, Buffalo, and Washington added the most value, while Chicago and Cleveland lost the most.
+- In the UMAP, win rate, EPA per play, success rate, and touchdowns per game all rise toward the same region, and Super Bowl champions group there. Safe to say these are correlated with one another
+- Buffalo is the favorite to win Super Bowl this year at about 26% and reaches the Super Bowl in 45% of simulations. San Francisco is next at 20%.
+- Jacksonville and Cincinnati follow at about 10% each, and no other team tops 6%.
+- The full-season simulation, even simulating the whole season where it can change the playoff order it shows roughly the same results
+
+
 ## Shilah's Section: Teams
 
 #### Data Collection:
@@ -26,13 +49,16 @@ In the second stage, I developed models to predict which team would win the Supe
 #### Results:
 For the playoff prediction stage, the Ridge and LASSO models produced test MSE values of approximately 0.1533 and 0.1535, respectively, with Ridge performing slightly better. Regular logistic regression performed poorly compared to the other models. I used Ridge to generate playoff probabilities for all 32 teams in the 2026 season. Based on these predictions, my model selected 14 playoff teams, consisting of seven teams from each conference. In the AFC, my predicted division winners were Buffalo (BUF), Houston (HOU), Cincinnati (CIN), and Kansas City (KC), while Jacksonville (JAX), Denver (DEN), and Pittsburgh (PIT) were selected as wild-card teams. In the NFC, my predicted division winners were Detroit (DET), San Francisco (SF), Dallas (DAL), and Carolina (CAR), while Chicago (CHI), Los Angeles (LA), and Minnesota (MIN) were selected as wild-card teams. Detroit had the highest predicted playoff probability at 94.8%, followed by Buffalo at 91.6% and San Francisco at 86.4%.
 
-![Predicted 2026 NFL Playoff Teams](playoff_predictions.png){width=80% fig.pos='H'}
+```{r}
+# ![Predicted 2026 NFL Playoff Teams](playoff_predictions.png){width=80% fig.pos='H'}
+```
 
 For the Super Bowl prediction stage, I compared the same four modeling approaches. The Ridge model produced a test MSE of approximately 0.0293, Random Forest produced 0.0297, and LASSO produced 0.0300. Regular logistic regression performed poorly compared to these models. Although Ridge had the lowest test MSE, I also considered how well each model ranked historical Super Bowl champions. Based on the combined comparison of test MSE and champion rankings, I selected Random Forest for my final predictions. After applying the Random Forest model to the 14 teams selected in the first stage, Cincinnati (CIN) received the highest predicted probability of winning Super Bowl LXI at 15.0%, followed closely by Buffalo (BUF) at 14.9%. Dallas (DAL) ranked third at 13.6%, followed by Houston (HOU) at 12.6% and Jacksonville (JAX) at 11.2%. Based on these results, my model predicts Cincinnati as the most likely team to win Super Bowl LXI, although the probabilities are relatively close among the top teams.
 
 
+(Shilah's graph wasn't working for the draft)
 ```{r, echo=FALSE, fig.pos='H', out.width='80%', fig.align='center'}
-knitr::include_graphics("superbowl_predictions.png")
+# knitr::include_graphics("superbowl_predictions.png")
 ```
 \FloatBarrier
 
