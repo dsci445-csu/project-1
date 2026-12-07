@@ -7,7 +7,15 @@ output:
     smaller: true
 ---
 
-<!-- Load Shilah's Code -->
+<!--
+Shilah notes for group:
+- Put all your code into a new .R script, then add source() under mine to load all your objects/use them
+- Use ## "Title" for each new slide to match format
+- Use **"words"** for bold
+-->
+
+
+<!-- Load Code -->
 ```{r setup, include=FALSE}
 source("NFLteam.R")
 ```
@@ -228,4 +236,10 @@ knitr::kable(
 <!-- Comparing all our Projects (~2 minutes, Will presents) -->
 
 ## Tying It All Together
+
+- 
+
+- 
+
+- 
 
