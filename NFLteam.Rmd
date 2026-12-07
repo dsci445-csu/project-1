@@ -209,6 +209,47 @@ x_test_all <- test_data_all %>%
 y_train_all <- train_data_all$made_playoffs
 y_test_all <- test_data_all$made_playoffs
 
+# Regular logistic regression
+playoff_train <- train_data_all %>%
+  select(all_of(model_predictors)) %>%
+  mutate(made_playoffs = y_train_all)
+
+logistic_playoff <- glm(
+  made_playoffs ~ .,
+  data = playoff_train,
+  family = "binomial"
+)
+
+logistic_playoff_probability <- predict(
+  logistic_playoff,
+  newdata = test_data_all %>% select(all_of(model_predictors)),
+  type = "response"
+)
+
+logistic_playoff_mse <- mean(
+  (y_test_all - logistic_playoff_probability)^2
+)
+
+
+# Random Forest all
+library(randomForest)
+
+rf_playoff <- randomForest(
+  x = x_train_all,
+  y = as.factor(y_train_all),
+  ntree = 1000
+)
+
+rf_playoff_probability <- predict(
+  rf_playoff,
+  newdata = x_test_all,
+  type = "prob"
+)[, "1"]
+
+rf_playoff_mse <- mean(
+  (y_test_all - rf_playoff_probability)^2
+)
+
 #LASSO all
 lasso_cv_all <- cv.glmnet(
   x_train_all,
@@ -249,6 +290,37 @@ ridge_mse_all
 
 
 ```
+
+```{r}
+
+# MODEL COMPAROSIN
+
+playoff_model_comparison <- tibble(
+  Model = c(
+    "Logistic Regression",
+    "LASSO",
+    "Ridge",
+    "Random Forest"
+  ),
+  Test_MSE = c(
+    logistic_playoff_mse,
+    lasso_mse_all,
+    ridge_mse_all,
+    rf_playoff_mse
+  )
+) %>%
+  arrange(Test_MSE)
+
+knitr::kable(
+  playoff_model_comparison,
+  digits = 5,
+  caption = "Comparison of Playoff Prediction Models"
+)
+
+
+
+```
+
 
 ```{r}
 
@@ -626,38 +698,72 @@ lasso_superbowl_mse
 
 ```{r}
 
-#Champion ranking
+# SUPERBOWL MODEL COMPAROSIN
 
-# Random Forest rankings
-playoff_superbowl_results <- test_superbowl %>%
-  mutate(predicted_probability = rf_superbowl_probability) %>%
+superbowl_model_comparison <- tibble(
+  Model = c(
+    "Ridge",
+    "Random Forest",
+    "LASSO"
+  ),
+  Test_MSE = c(
+    ridge_superbowl_mse,
+    rf_superbowl_mse,
+    lasso_superbowl_mse
+  )
+) %>%
+  arrange(Test_MSE)
+
+knitr::kable(
+  superbowl_model_comparison,
+  digits = 5,
+  caption = "Comparison of Super Bowl Prediction Models"
+)
+
+```
+
+```{r}
+
+#CHAMPION RANKINGS
+
+# Rank playoff teams by Random Forest predicted probability
+rf_champion_rankings <- test_superbowl %>%
+  mutate(
+    predicted_probability = rf_superbowl_probability
+  ) %>%
   filter(made_playoffs == 1) %>%
   group_by(season) %>%
-  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
+  mutate(
+    predicted_rank = min_rank(desc(predicted_probability))
+  ) %>%
   ungroup()
 
-# Ridge rankings
-ridge_playoff_results <- test_superbowl %>%
-  mutate(predicted_probability = ridge_superbowl_probability) %>%
-  filter(made_playoffs == 1) %>%
-  group_by(season) %>%
-  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
-  ungroup()
+# Keep only the actual Super Bowl winner from each season
+actual_champion_rankings <- rf_champion_rankings %>%
+  filter(won_superbowl == 1) %>%
+  select(
+    season,
+    actual_champion = team,
+    predicted_rank,
+    predicted_probability
+  ) %>%
+  arrange(season)
 
-# LASSO rankings
-lasso_playoff_results <- test_superbowl %>%
-  mutate(predicted_probability = lasso_superbowl_probability) %>%
-  filter(made_playoffs == 1) %>%
-  group_by(season) %>%
-  mutate(predicted_rank = min_rank(desc(predicted_probability))) %>%
-  ungroup()
+# Display results
+knitr::kable(
+  actual_champion_rankings,
+  digits = 4,
+  caption = "Actual Super Bowl Winners and Random Forest Predicted Rankings"
+)
 
 ```
 
 
+
+
 ```{r}
 
-#PREDICT 2026
+#PREDICT 2026 SUPERBOWL
 
 
 # Remove zero-variance predictor from 2026 data
