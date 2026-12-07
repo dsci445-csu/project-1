@@ -194,36 +194,23 @@ ggplot(
   )
 ```
 
-## Champion Ranking Comparison
-
-```{r champion-table, echo=FALSE}
-knitr::kable(
-  actual_champion_rankings,
-  digits = 3
-)
-```
-
 ## Team Level Analysis
 
-- Detroit had the highest playoff probability (94.8%) but only a 6.2% Super Bowl probability, demonstrating the difference between qualifying and winning
+- Detroit: highest playoff probability (94.8%), but only 6.2% Super Bowl probability
 
-- Buffalo ranked highest in both models, making it the most consistent contender across the two predictions
-
-- Kansas City received only an 8.9% championship probability despite its recent championship history
-
-- The top five teams account for 62.7% of predicted championship probability, but no individual team exceeds 15.5%
+- Buffalo: ranked highest in both models
 
 **Limitations:**
 
-- Limited number of Super Bowl champions in training data
+- Few Super Bowl champions in training data
 
-- Original super bowl prediction model: each observation is a difference in teams statistics (didn't work!)
+- Original head-to-head model was ineffective
 
-- Only used first 12 weeks of regular-season statistics
+- Only first 12 weeks of statistics used
 
-- Changes in NFL rules and playing styles over time
+- NFL rules and playing styles change over time
 
-- Injuries, coaching, and unpredictable game outcomes not captured
+- Injuries, coaching, and game unpredictability not included
 
 <!-- Cody's Slides (~2 minutes) -->
 
