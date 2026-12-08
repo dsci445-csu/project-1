@@ -19,16 +19,13 @@ Shilah notes for group:
 <!-- Load Code -->
 ```{r setup, include=FALSE}
 source("NFLteam.R")
-<<<<<<< HEAD
 source("NFLPlayers.R")
-=======
 source("NFLPlays.R")
 library(dplyr)
 library(tidyr)
 library(ggplot2)
 library(patchwork)
 will_pct <- function(x, acc = 0.1) scales::percent(x, accuracy = acc)
->>>>>>> 6162dfdfe9ee49dd2495982f013ca93055fe5fc1
 ```
 
 <!-- Shilah's Slides (~2 minutes) -->
