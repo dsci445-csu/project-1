@@ -15,6 +15,31 @@ Shilah notes for group:
 - Use **"words"** for bold
 -->
 
+```{css, echo=FALSE}
+.box-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 3%;
+  margin-top: 30px;
+}
+.box {
+  flex: 1;                      /* three equal-width boxes */
+  border: 2px solid #2c7fb8;
+  border-radius: 10px;
+  padding: 15px;
+  background: #f0f6fb;
+  text-align: center;
+}
+.summary {
+  width: 70%;
+  margin: 40px auto 0 auto;     /* centers it */
+  padding: 15px;
+  text-align: center;
+  font-size: 1.1em;
+  font-weight: bold;
+  border-top: 3px solid #2c7fb8;
+}
+```
 
 <!-- Load Code -->
 ```{r setup, include=FALSE}
@@ -465,9 +490,41 @@ know about injuries or QB changes. -->
 
 ## Tying It All Together
 
-- 
+:::: {.box-row}
+::: {.box}
+**Cody top 5**
+- SF - 22.4%
+- BUF - 12.3%
+- CIN - 9.3%
+- KC - 9.3%
+- DET - 8.9%
+:::
 
-- 
+::: {.box}
+**Shilah top 5**
+- BUF - 15%
+- HOU - 13%
+- CIN - 12.7%
+- MIN - 11.3%
+- JAX - 11.1%
+:::
 
-- 
+::: {.box}
+**Will top 5**
+- BUF - 26%
+- SF - 19%
+- CIN - 12%
+- JAX - 8%
+- DET - 7%
+:::
+::::
 
+::: {.summary}
+POWER RANKINGS
+**Power Ranking:** 1. BUF 17.8% (3 of 3) · 2. SF 13.8% (2 of 3) · 3. CIN 11.3% (3 of 3) · 4. JAX 6.4% (2 of 3) · 5. DET 5.3% (2 of 3)
+
+**Conclusion**
+Our models show that the Buffaloes have the best chance at winning the Superbowl when we put them all together at 17.8%
+:::
+
+## Questions
