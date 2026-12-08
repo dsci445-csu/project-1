@@ -18,6 +18,7 @@ Shilah notes for group:
 <!-- Load Code -->
 ```{r setup, include=FALSE}
 source("NFLteam.R")
+source("NFLPlayers.R")
 ```
 
 <!-- Shilah's Slides (~2 minutes) -->
@@ -228,6 +229,94 @@ knitr::kable(
 <!-- Cody's Slides (~2 minutes) -->
 
 ## Predicting Super Bowl LXI-Player Level 
+
+**Research Goal**
+
+Can player production and availability alone predict the champion?
+
+**Data**
+
+Source: nflreadr
+
+- Player stats by position (QB, RB, WR, TE, DL, LB, DB), 2009–2025
+- Injury reports weighted by snap share (missing starter vs. backup)
+
+**Methodology**
+
+- Season-to-date stats through Week 13, scaled against the league that week
+- Trained on weeks 1–16 of every past season (8,704 team-weeks, 86 predictors)
+- **Leave-one-season-out** cross-validation, scored by Brier score
+- Compared Ridge, LASSO, Random Forest, and XGBoost
+
+## Player Model Results
+
+```{r player-table, echo=FALSE}
+knitr::kable(
+  player_model_comparison,
+  digits = 4,
+  col.names = c("Model", "Brier Score", "Median Champion Rank", "Champion in Top 5 (of 17)")
+)
+```
+
+**Selected model:** Ridge Logistic Regression
+
+- Ridge best (about 1.6% better than guessing); Random Forest barely beat guessing, XGBoost and LASSO did worse
+- Most influential: **QB efficiency** (EPA per dropback, TD rate) and tight end EPA
+
+## 2026 Super Bowl Probabilities: Players Only
+
+```{r player-sb-graph, echo=FALSE, fig.width=9, fig.height=5}
+ggplot(
+  player_sb_predictions,
+  aes(x = reorder(team, probability), y = probability)
+) +
+  geom_col(fill = "firebrick") +
+  coord_flip() +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "NFL Team",
+    y = "Probability"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 10),
+    axis.text.x = element_text(size = 10)
+  )
+```
+
+Narrow spread (CIN 4.6% to BUF 3.7%): player stats are a weak signal
+
+## Player-Level Playoff Simulation
+
+```{r player-sim-graph, echo=FALSE, fig.width=9, fig.height=4.2}
+ggplot(
+  player_playoff_sim,
+  aes(x = reorder(team, probability), y = probability)
+) +
+  geom_col(fill = "firebrick") +
+  coord_flip() +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = "NFL Team",
+    y = "Probability"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 9),
+    axis.text.x = element_text(size = 10)
+  )
+```
+
+- Simulated the 92 remaining games, then the bracket **10,000** times
+- Game model uses home minus away player stats (AUC 0.65)
+- SF leads as the projected NFC top seed
+- **Limits:** only 17 champions, no line or special teams data
 
 <!-- Will's Slides (~3 minutes) -->
 

@@ -70,7 +70,7 @@ snap_start_season <- 2012   # snap-count data begins in 2012
  
 # ---- Validation and models ---------------------------------------------
 cv_scheme     <- "leave_one_season_out"  # or "5fold" (much faster)
-models_to_run <- c("lasso", "ridge")#, "rf", "xgboost")  #Commented out the rf and xgboost as they take forever to run and the choosen model was ridge with them
+models_to_run <- c("lasso", "ridge", "rf", "xgboost")  #Commented out the rf and xgboost as they take forever to run and the choosen model was ridge with them
 select_by     <- "brier"   # "brier", "median_champion_rank", or "roc_auc"
 tune_size     <- 8         # tuning combinations for rf and xgboost
 use_parallel  <- FALSE    # TRUE uses all but one CPU core
@@ -845,13 +845,12 @@ head(super_bowl_predictions, 10)
 
 ```{r prediction-plot}
 super_bowl_predictions |>
-  slice_max(win_percentage, n = 15) |>
   mutate(team = fct_reorder(team, win_percentage)) |>
   ggplot(aes(x = team, y = win_percentage)) +
   geom_col() +
   coord_flip() +
   labs(
-    title = "Player-Only Super Bowl LXI Predictions (Top 15)",
+    title = "Player-Only Super Bowl LXI Predictions",
     subtitle = paste0("Selected model: ", selected_model,
                       " | training: ", train_mode,
                       " | data through week ", week_used),
@@ -1003,7 +1002,7 @@ This section uses the player-only game-winner model to simulate every remaining 
 The standings use win percentage, division win percentage, and conference win percentage as tiebreakers. The NFL has additional head-to-head and strength-of-victory rules, so close ties may not match the official NFL tiebreaker order exactly. Ties in individual games are not simulated.
 
 ```{r remaining-season-simulation}
-regular_season_simulations <- 1000
+regular_season_simulations <- 3000
 
 # Get the 2026 schedule and separate completed games from games still to play.
 # Conference and division labels come from load_teams(), not the schedule.
