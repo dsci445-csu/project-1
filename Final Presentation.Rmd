@@ -5,6 +5,7 @@ output:
   ioslides_presentation:
     widescreen: true
     smaller: true
+  beamer_presentation: default
 ---
 
 <!--
@@ -18,6 +19,12 @@ Shilah notes for group:
 <!-- Load Code -->
 ```{r setup, include=FALSE}
 source("NFLteam.R")
+source("NFLPlays.R")
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+will_pct <- function(x, acc = 0.1) scales::percent(x, accuracy = acc)
 ```
 
 <!-- Shilah's Slides (~2 minutes) -->
@@ -218,7 +225,152 @@ ggplot(
 
 <!-- Will's Slides (~3 minutes) -->
 
-## Predicting Whatever Will Is Predicting-Play Level 
+## Predicting Super Bowl LXI-Play Level
+
+**Goal:** Look at everyfootball game play by play. Find out what makes a good play, and who makes a good play. Using this information predict who will be the next Super Bowl Champion
+
+**Data:** nflreadr play-by-play and schedules, 2006--2026 (699,066 offensive plays, 5,623 games), this is lowered later to 2016-2026, as before 2016 there was no passing data in the data set.
+
+**Pipeline**
+
+1. Roll plays up into team-game stats: Estimated points added (EPA), wins, points allowed, points scored.
+2. Profile each team by its last `r will$window` games before kickoff
+3. Standardize all `r will$counts$n_feats` stats within each season (z-scores)
+4. Matchup = team profile minus opponent profile, plus home field and rest days
+5. Model each game's win chance, then simulate the rest of 2026 and the playoffs `r format(will$n_sims, big.mark = ",")` times.
+
+## Models I Tried
+
+- Trained on `r min(will$train_years)`--`r min(will$valid_years) - 1` games, judged on `r min(will$valid_years)`--`r max(will$valid_years)` games.
+- All four get the same inputs: `r will$counts$n_feats` stat gaps + home field + rest
+
+```{r will-models, echo=FALSE}
+options(knitr.kable.NA = "")
+bind_rows(will$compare, will$baselines) %>%
+  mutate(model = recode(model, logistic = "Logistic regression", lasso = "Lasso logistic",
+                        ridge = "Ridge logistic", forest = "Random forest",
+                        `always pick home team` = "Baseline: home team",
+                        `always pick betting favorite` = "Baseline: betting favorite")) %>%
+  select(Model = model, Accuracy = accuracy, `Log loss` = log_loss, Brier = brier, AUC = auc) %>%
+  knitr::kable(digits = 3)
+```
+
+**Selected:** `r will$best`, refit on `r min(will$train_years)`--`r max(will$train_years)`. It has called `r will_pct(will$test_2026$accuracy)` of `r will$test_2026$games` games in 2026 so far.
+
+**Biggest drivers:** `r paste(head(will$weights$variable[order(-abs(will$weights$weight))], 3), collapse = ", ")`
+
+<!-- Notes: Log loss rewards being confident and right, so it's a stricter test than accuracy.
+The betting line is the real benchmark to beat. -->
+
+## UMAP: Where Super Bowl Champions Live
+
+- Each point represents a team-season. UMAP (Uniform Manifold Approximation and Projection) is a dimensional reduction technique that uses topology to gather the global structure more accurately compared to its counter parts (PCA, T_SNE).
+
+```{r will-umap, echo=FALSE, fig.width=11, fig.height=5}
+u <- will$umap
+
+p_labels <- ggplot(u, aes(umap1, umap2, label = sprintf("%s %02d", team, season %% 100))) +
+  geom_text(data = filter(u, !sb_winner), aes(color = made_playoffs), size = 2) +
+  geom_text(data = filter(u, sb_winner),
+            color = "#1E8449", fontface = "bold", size = 2.6) +
+  scale_color_manual(values = c("made playoffs" = "#C0392B", "missed playoffs" = "grey55",
+                                "season in progress" = "#2E6DA4")) +
+  labs(color = NULL, caption = "Bold green = Super Bowl champion") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+p_win <- ggplot(u, aes(umap1, umap2, color = std_win_rate)) +
+  geom_point(size = 1.4) +
+  scale_color_gradient2(low = "#2E6DA4", mid = "grey90", high = "#C0392B",
+                        limits = c(-2.5, 2.5), oob = scales::squish) +
+  labs(color = "std win rate") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+p_labels + p_win + plot_layout(widths = c(1.3, 1))
+```
+
+<!-- Notes: Left: champions (green) bunch up in one region, the same region that's deep red
+for win rate on the right. Blue 2026 teams that land in or near that region have
+championship-type profiles. UMAP is a check, not the model: the model uses the same stats
+directly, and only nearby positions on the map mean anything. -->
+
+## From Game Odds to a Champion
+
+- Gives each team a chance to play at home roughly, giving that team better odds.
+- Higher seed hosts; the Super Bowl is neutral. No. 1 seed gets the bye
+
+:::::: {.columns}
+::: {.column width="48%"}
+**Simulate the rest of the year**
+
+- Play the `r will$games_left` remaining regular-season games, then add these to the current records and keep the rolling window.
+- Play that bracket
+- Repeat `r format(will$n_sims, big.mark = ",")` times. Each time re-simulating the `r will$games_left` games plus the tournament.
+:::
+::: {.column width="4%"}
+:::
+::: {.column width="48%"}
+**Keep the current rankings**
+- Freeze the most likely favorite and 3 likeliest wild cards
+- Seed by projected wins
+- Run another simulation assuming if the playoffs started tomorrow.
+:::
+::::::
+
+## Results: Projected Bracket
+
+- Using the top 7 per conference, lining them up at their chance to win the Super Bowl this year.
+
+```{r will-bracket, echo=FALSE, fig.width=9, fig.height=4.6}
+will$bracket %>%
+  mutate(label = paste0(team, " (", conf, " #", seed, ")"), order = champion) %>%
+  select(label, order, `Divisional round` = divisional, `Conference title game` = conf_title_game,
+         `Super Bowl` = super_bowl, `Win Super Bowl` = champion) %>%
+  pivot_longer(-c(label, order)) %>%
+  mutate(name = factor(name, levels = c("Divisional round", "Conference title game", "Super Bowl", "Win Super Bowl"))) %>%
+  ggplot(aes(name, reorder(label, order), fill = value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = scales::percent(value, accuracy = 1)), size = 3) +
+  scale_fill_gradient(low = "grey97", high = "#C0392B", labels = scales::percent) +
+  labs(x = NULL, y = NULL, fill = NULL) +
+  theme_minimal()
+```
+
+<!-- Notes: Each row is a team's chance to reach each round. The No. 1 seeds get the bye, so
+they're at 100% for the divisional round. -->
+
+## Results: Who Wins Super Bowl LXI?
+
+```{r will-fav, include=FALSE}
+fav       <- slice_max(will$outlook, sb_win_all_sims, n = 1, with_ties = FALSE)
+fixed_fav <- slice_max(will$bracket, champion, n = 1, with_ties = FALSE)
+top_rate  <- slice_max(will$outlook, rating, n = 1, with_ties = FALSE)
+```
+
+- Full season simulation favorite: **`r fav$team`** (`r will_pct(fav$sb_win_all_sims)`)
+- If the playoffs started today: **`r fixed_fav$team`** (`r will_pct(fixed_fav$champion)`)
+- Best power rating: `r top_rate$team`, with a `r will_pct(top_rate$rating, 1)` average chance to beat any other team on a neutral field
+
+```{r will-sb, echo=FALSE, fig.width=9, fig.height=3.6, message=FALSE, warning=FALSE}
+will$outlook %>%
+  select(team, sb_win_all_sims) %>%
+  left_join(select(will$bracket, team, champion), by = "team") %>%
+  filter(sb_win_all_sims >= 0.005 | !is.na(champion)) %>%
+  pivot_longer(c(sb_win_all_sims, champion)) %>%
+  mutate(name = recode(name, champion = "Keep current rankings (fixed field)",
+                       sb_win_all_sims = "Simulate the rest of the year")) %>%
+  ggplot(aes(value, reorder(team, value), fill = name)) +
+  geom_col(position = "dodge") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("grey60", "#C0392B")) +
+  labs(x = "Chance to win the Super Bowl", y = NULL, fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.y = element_text(size = 7))
+```
+
+<!-- Notes: Limitations: tiebreakers are random rather than NFL rules, and the model doesn't
+know about injuries or QB changes. -->
 
 <!-- Comparing all our Projects (~2 minutes, Will presents) -->
 
