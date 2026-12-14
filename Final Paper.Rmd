@@ -50,7 +50,7 @@ In the second stage, I developed models to predict which team would win the Supe
 For the playoff prediction stage, the Ridge and LASSO models produced test MSE values of approximately 0.1533 and 0.1535, respectively, with Ridge performing slightly better. Regular logistic regression performed poorly compared to the other models. I used Ridge to generate playoff probabilities for all 32 teams in the 2026 season. Based on these predictions, my model selected 14 playoff teams, consisting of seven teams from each conference. In the AFC, my predicted division winners were Buffalo (BUF), Houston (HOU), Cincinnati (CIN), and Kansas City (KC), while Jacksonville (JAX), Denver (DEN), and Pittsburgh (PIT) were selected as wild-card teams. In the NFC, my predicted division winners were Detroit (DET), San Francisco (SF), Dallas (DAL), and Carolina (CAR), while Chicago (CHI), Los Angeles (LA), and Minnesota (MIN) were selected as wild-card teams. Detroit had the highest predicted playoff probability at 94.8%, followed by Buffalo at 91.6% and San Francisco at 86.4%.
 
 ```{r}
-# ![Predicted 2026 NFL Playoff Teams](playoff_predictions.png){width=80% fig.pos='H'}
+#![Predicted 2026 NFL Playoff Teams](playoff_predictions.png){width=80% fig.pos='H'}
 ```
 
 For the Super Bowl prediction stage, I compared the same four modeling approaches. The Ridge model produced a test MSE of approximately 0.0293, Random Forest produced 0.0297, and LASSO produced 0.0300. Regular logistic regression performed poorly compared to these models. Although Ridge had the lowest test MSE, I also considered how well each model ranked historical Super Bowl champions. Based on the combined comparison of test MSE and champion rankings, I selected Random Forest for my final predictions. After applying the Random Forest model to the 14 teams selected in the first stage, Cincinnati (CIN) received the highest predicted probability of winning Super Bowl LXI at 15.0%, followed closely by Buffalo (BUF) at 14.9%. Dallas (DAL) ranked third at 13.6%, followed by Houston (HOU) at 12.6% and Jacksonville (JAX) at 11.2%. Based on these results, my model predicts Cincinnati as the most likely team to win Super Bowl LXI, although the probabilities are relatively close among the top teams.
@@ -62,32 +62,50 @@ For the Super Bowl prediction stage, I compared the same four modeling approache
 ```
 \FloatBarrier
 
-## Cody's Section: Players
+## Cody’s Section: Players
+```{r include=FALSE}
+source("NFLPlayers.R")
+```
 
-#### Data Collection:
-For my contribution, I used player-level statistics from the `nflreadr` package for the 2009 through 2025 seasons, which is when defensive player statistics become available, plus the 2026 season to be predicted. I downloaded weekly offensive and defensive player statistics, weekly injury reports, and snap counts (available from 2012 on). Historical Super Bowl winners came from the NFL schedule data. I limited the training to regular-season games.
+### Data Collection
 
-Players were grouped by position (QB, RB, WR, TE, DL, LB, and DB), and each group was given only the statistics that fit its role. For example, QBs received passing statistics, and DL, LB, and DB received defensive statistics such as sacks, QB hits, tackles for loss, interceptions, and passes defended. I summed each position group's weekly statistics by team and accumulated them through the season, so each row is one team's season-to-date totals after a given week. I then built efficiency measures from those totals, such as QB completion percentage, EPA per dropback, sack rate (a proxy for offensive-line pass protection), yards per carry, and receiver catch rate.
+I collected player statistics from the `nflreadr` package for the 2009–2025 seasons and used 2026 data to make the predictions. I also included weekly injury reports and snap counts, which were available starting in 2012. I used the schedule data to identify Super Bowl winners and only included regular-season games.
 
-I also built player injusry and avalibility features from the injury reports. A player was counted as unavailable if listed as Out or Doubtful. I recorded both the current week's unavailable players and season-to-date averages. Each unavailable player was also weighted by the share of team snaps they had played earlier that season, so a missing starter counted for much more than a missing backup, and a separate indicator flags a starting QB being out. Because league-wide totals change over time and grow each week, I converted every predictor to a z-score relative to the other teams in the same season and week. This produced 86 predictors. Kicker statistics were left out as PAT was very correlated with a teams TD rates, and I wanted to keep that seperate.
+To get a better picture of each team's roster, I separated players into seven position groups: QB, RB, WR, TE, DL, LB, and DB. I then combined their weekly stats by team and kept a running total throughout each season. For quarterbacks, I looked at completions, passing yards, touchdowns, interceptions, EPA, and sacks taken. For running backs, I included carries, rushing yards, touchdowns, fumbles lost, and receiving stats. For receivers and tight ends, I used targets, catches, receiving yards, touchdowns, air yards, and yards after catch. Defensive stats included sacks, QB hits, tackles for loss, interceptions, passes defended, forced fumbles, and tackles.
 
-#### Methodology:
-Each team's weekly snapshot was labeled `yes` if that team won the Super Bowl that season and `no` otherwise. I trained on snapshots from weeks 1 through 16 of every season from 2009 to 2025 (8,704 team-week rows, of which 272 belong to the 17 champions). The 2026 prediction used only 2026 data through Week 13, the latest week available.
+Along with these totals, I calculated efficiency stats such as completion percentage, yards per attempt, touchdown rate, yards per carry, and catch rate. I also used EPA per dropback, which measures how much a quarterback contributes to his team's expected points on each pass play. QB sack rate helped account for how well the offensive line protected the quarterback.
 
-I compared ridge and LASSO logistic regression, tuning the penalty by cross-validation. Because there are only 17 champions and every snapshot from one season shares the same label, I used leave-one-season-out cross-validation: each fold holds out an entire season, so the model is never tested on a champion it has already seen. Models were scored on out-of-fold predictions at Week 13, with predictions rescaled to sum to 1 within each season. I used the Brier score (compared with guessing 1/32 for every team), the rank given to the true champion, and how often the champion landed in the model's top five. I selected the final model by Brier score and refit it on all training data to produce 2026 probabilities, rescaled to sum to 100% across the 32 teams. (Random forest and XGBoost were set up in the code but not in the fianl run because of their long tuning time, when tested they preformed worse than ridge and lasso)
+To account for injuries, players listed as Out or Doubtful counted as unavailable, and I weighted injuries by snap share, or how often a player was on the field. I tracked both current-week and season-average injuries and included a separate indicator for when the starting QB was out. Finally, I converted the predictors to z-scores based on the rest of the league in the same season and week, leaving me with 86 predictors. I left kickers out because PATs were highly correlated with team touchdown rate.
 
-I then extended the model to simulate the playoffs. I trained a game-winner model (ridge logistic regression) on 1,355 historical late-season regular-season and playoff games, using the difference between the home and away teams' player features. I used it to simulate the 92 remaining 2026 regular-season games 1,000 times, which gave a projected playoff field and seeding. I then simulated the playoff bracket 10,000 times to estimate each team's chance of reaching each round and winning the Super Bowl.
+### Methodology
 
-#### Results:
-Ridge outperformed LASSO. Ridge had a Brier score of 0.0298 versus 0.0310 for LASSO, and the naive 1/32 guess scored 0.0303, so only ridge beat naive guessing, and by a small margin (a Brier skill score of about 1.6%). Ridge ranked the actual champion at a median of 5th out of 32 teams and placed the champion in its top five in 10 of 17 seasons, compared with a median rank of 8 and 7 of 17 for LASSO. Teams assigned about 3.6% won about 4.9% of the time, and the small group assigned about 5.6% won about 15% of the time (3 of 20 team-seasons), while teams assigned about 2.5% or less rarely won. The model ranks teams usefully but understates how much better its top-rated teams are. The most influential predictors were quarterback efficiency (EPA per dropback, passing EPA, touchdown rate, and yards per attempt) and tight end receiving EPA, while a high number of QB sacks suffered was associated with a lower championship probability.
+Each team-week snapshot was labeled yes if that team won the Super Bowl that season and no otherwise. I trained on Weeks 1–16 from 2009–2025, giving me 8,704 rows, including 272 snapshots from the 17 champions. I used data through Week 13 for 2026 predictions.
 
-Using data through Week 13, the player-only model gave Cincinnati the highest probability of winning Super Bowl LXI at 4.6%, followed by Jacksonville (4.5%), Detroit (4.4%), Las Vegas (4.3%), and San Francisco (4.3%). The spread is narrow, which fits the weak signal in the data. The game-winner model had a cross-validated ROC AUC of 0.653, meaning player statistics predict individual games only modestly. In the season simulation, the projected AFC field was Buffalo, Cincinnati, Kansas City, Jacksonville, Denver, New England, and Pittsburgh, and the projected NFC field was San Francisco, Detroit, the New York Giants, Carolina, Chicago, Minnesota, and Los Angeles. Within the playoff simulation, San Francisco won the Super Bowl most often at roughly [exact]%, followed by Cincinnati, Buffalo, Jacksonville, and Detroit. San Francisco ranks higher in the simulation than in the direct prediction because it is projected as the NFC's top seed, which gives it a shorter path.
+I compared ridge logistic regression, LASSO, Random Forest, and XGBoost using leave-one-season-out cross-validation. Models were evaluated using Brier score, champion rank, and how often the champion finished in the top five. Ridge performed best with a Brier score of 0.0298, compared with 0.0302 for Random Forest, 0.0305 for XGBoost, and 0.0310 for LASSO. The equal-probability baseline was 0.0303, so ridge was selected and refit using all training data.
 
-*Add resutls graph here
+For playoff odds, I built a separate ridge game-winner model using 1,355 late-season and playoff games from 2009–2025. Using differences between the home and away teams’ player stats, I simulated the 92 remaining 2026 games 1,000 times. Each simulation selected seven playoff teams per conference using win percentage and simple tiebreakers. I used the most common team at each seed to create a projected bracket, then simulated it 10,000 times. Matchup probabilities were averaged with each team as the home team to remove home-field advantage.
 
-*Add simulation results (paragraph and chart) here when finilized 
+### Results
 
-These results should be treated as exploratory. With only 17 champions, the weekly snapshots of a single season are highly correlated copies of the same team, so they add far less information than the row count suggests. Position-group totals also depend on playing time and roster depth, and the model does not capture offensive-line or special-teams quality directly.
+Ridge’s median rank for the actual champion was fifth out of 32 teams, and it ranked the champion in the top five in 10 of 17 seasons. The model could rank teams reasonably well but tended to underestimate the strongest ones. 
+Important predictors included quarterback efficiency, tight end receiving EPA, and defensive back interceptions and passes defended. Sacks suffered were negatively related to winning, while passing offense mattered more overall than defense. This suggests that teams with efficient passing offenses and quarterbacks who avoid negative plays had an advantage. Defensive production also mattered, but it was less influential than offensive efficiency in this model.
+
+The direct player model gave San Francisco the highest Super Bowl probability at 4.8%, followed by Detroit and Cincinnati at 4.5% each, Kansas City at 4.2%, and Las Vegas at 4.1%. The playoff simulation gave San Francisco a 22.4% chance of winning, followed by Buffalo at 12.3%, Kansas City and Cincinnati at 9.3% each, and Detroit at 8.9%. San Francisco ranked higher in the simulation because it was projected as the NFC’s top seed and received a first-round bye. The game-winner model had a cross-validated ROC AUC of 0.653, indicating only moderate accuracy in predicting individual games.
+
+```{r echo=FALSE}
+ggplot(player_playoff_sim,
+       aes(x = reorder(team, probability), y = probability)) +
+  geom_col(fill = "grey35") +
+  geom_text(aes(label = percent(probability, accuracy = 0.1)),
+            hjust = -0.1, size = 3) +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "Team", y = "Estimated Super Bowl probability") +
+  theme_minimal()
+```
+
+These results are limited by the small number of champions (17), similar weekly snapshots within each season, and the lack of direct offensive-line and special-teams stats. The playoff simulation also held team stats at Week 13 and used one projected bracket, even though some teams were close to the playoff cutoff.
 
 ## Model Comparison
 
@@ -95,5 +113,10 @@ These results should be treated as exploratory. With only 17 champions, the week
 
 ## Conclusion
 
-[Summarize the findings, limitations, and potential improvements.]
+This project used three different approaches to predict the winner of Super Bowl LXI: play-level, team-level, and player-level statistics. The models did not settle on one clear favorite, but Buffalo, Cincinnati, and San Francisco appeared near the top across the predictions. Will's model favored Buffalo at 26%, Shilah's favored Cincinnati at 15.0%, and Cody's player model gave San Francisco the highest probability at 22.4%.
 
+One takeaways was how much the predictions changed depending on which statistics were used. A team might look strong based on its overall record but less impressive when looking at individual player performance or efficiency on each play. This is why looking at only wins and losses does not always tell the whole story. Each approach picked up strengths and weaknesses that the others could miss.
+
+There are a few limitations to our models and predictions. Super Bowl winners are very rare, so the models had a limited number of champions to learn from. NFL teams also change throughout a season as players get injured, return to the lineup, or improve, meaning earlier statistics may not reflect how a team looks by playoff time. 
+
+A good next step would be to combine all three approaches into one model so that play efficiency, team performance, and individual player contributions can be considered together. Updating the predictions each week would also help account for injuries and changes in performance. Even though none of the models are incredibly certain, these results gives a better understanding of what separates the strongest teams and how many different factors can contribute to winning a Super Bowl.

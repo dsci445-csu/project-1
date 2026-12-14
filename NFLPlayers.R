@@ -13,7 +13,6 @@ library(ggplot2)
 library(scales)
 
 # ---- Model comparison (leave-one-season-out CV, scored at Week 13) -------
-# ---- Model comparison (leave-one-season-out CV, scored at Week 13) -------
 player_model_comparison <- tribble(
   ~model,           ~brier,  ~median_rank, ~top5,
   "Ridge",          0.0298,  5,            10,
