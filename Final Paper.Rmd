@@ -1,43 +1,108 @@
 ---
-title: "DSCI 445 Final Project"
+title: "Predicting the 2026 Super Bowl Champion Using NFL Statistics"
+subtitle: "DSCI 445 Final Project"
+author: "Group 1: Shilah Pless, Cody Kane, Will Acheson"
 output: pdf_document
 header-includes:
   - \usepackage{float}
   - \usepackage{placeins}
 ---
 
-# Predicting the 2026 Super Bowl Champion Using NFL Statistics
+# Introduction
 
-## Introduction
+This project predicts the winner of Super Bowl LXI using data from the `nflreadr` package. We split the work into three parts, each looking at the question from a different angle: `play-by-play data`, `team statistics`, and `roster and player statistics`. Each part builds its own predictive model, and together they give several views of which teams are most likely to win the title.
 
-This project predicts the winner of Super Bowl LXI using data from the nflreadr package. We split the work into three parts, each looking at the question from a different angle: play-by-play data, team statistics, and roster and player statistics. Each part builds its own predictive model, and together they give several views of which teams are most likely to win the title.
+# Will's Section: Plays
 
-## Will's Section: Plays
+```{r setup-results, include=FALSE}
+source("NFLPlays.R")
+library(dplyr); library(tidyr); library(ggplot2)
+```
 
+##### Research Question
+For this project I looked at each team based on every play that they made. My question to answer is as follows: `Can I use the play-by-play data to forecast the rest on an ongoing season then can I predict a Superbowl winner for this year`.
 
 #### Data Collection:
-- Pulled play-by-play data for every NFL season from 2006 through the current 2026 season using `nflreadr`, specifically looked at 2016 onwards as the pass varaible was added in the year 2016
-- Grouped plays into calls run left/middle/right, short/deep pass, punt, field goal and then removed fake punts, blocked punts, and botched snaps as those are unpredictable of a play to "call"
-- Built a "desperation" measure (DoP) from the offense's win probability and the share of game time used. This allows me to artificially create the urgency that often teams find when they are at the end of the game. Calculated from (1 - win probability)
+
+##### Data Gathering
+
+Using the `nflreadr` package I imported the play-by-play data with `load_pbp()`. I specifically was interested in all the games from `2006-2026`. The plays before 2016 were missing passing information. I had to change the training data to `2016-2026` later on when I try to predict the rest of the season. I trained my data on years `(2006-2016)-2023` and tested it on `2024-2025`. The reason why I didn't test my algorithm on 2026 is the season isn't fully complete.
+
+##### Data Cleaning
+
+I normalized many of the variables to their `z score`. This is in relation to the season averages of all other teams from their season. Over time the average score per game has jumped all over, and I didn't want this to affect the weight of each team. There are many null variables in my data set as we need to account for the stats of many different types of plays. Only one play could happen at a time causing for many of these null values to exist. Then breaking into 4 categories. Removed the outlines leaving us with the following: `run left/middle/right`, `pass short/deep`, `punt`, `field goal`. Following that I then removed `fake punts`, `blocked punts`, and `botched snaps`. I am interested in the outcome of a play based on pre-snap information. This left me with the tough decision to leave out these plays. For my data I had a couple complications. First, some of the teams over the years have changed which City they are located in so I had to merge teams that moved. Next the passing information was only added in 2016. This caused a lot of information that I was looking to use to be dropped.
+
+##### Feature Engineering
+
+The last thing I did for setting up my variables and finalizing the data I am collecting. I added a value called desperation of play `DoP`. `DoP` is defined as `the urgency to score on this exact play: Not just the drive`. This is used as a desperation measure, created from `1 - win probability`. This added variable puts weights to high variance plays at the end of the game.
 
 #### Methodology:
-- The Play value: Scored each play by combining standardized EPA (estimated points added) and WPA (win probability added). As DoP rises more weight shifts to WPA.
-- Situation table: Averaged play value by down, distance, field position, and DoP level (2015–2024), I only trained on models up through 2024. Then added a RFR (random forest regressor) to guess the best play given the variables explained earlier.
-- Random forest: Fit a forest on plays using score, time, spread, weather and teams. Then compared its test RMSE with the situation table's.
-- Game-winner model: Summarized each team's previous 15 games into 34 stats standardized within each season, this way we could have all the prediction stats before the game. Then used the difference between opponents. Compared logistic, LASSO, Ridge, and Random Forest on 2023–2025 games and kept the one with the lowest log loss. Trained these on the previous data, but figured its more accurate to test on the most recnt data. Still leaving out 2026
-- UMAP: Projected every team per season (2007–2026) onto two dimensions to group similar teams and highlight where playoff teams and Super Bowl champions fall. It was easy to see that there is a clear relationship to where super bowl champions reside, playoff teams and all others (super cool graph on this)
-- Simulation: Played out the rest of the 2026 season and the playoffs 10,000 times.
 
-#### Results:
-- Predicted success rates closely match actual success rates across the full range. We can see this as the calibration curve sits on the diagonal.
-- Deep passing showed the largest team effects. I have a graph on this that shows Green Bay, Buffalo, and Washington added the most value, while Chicago and Cleveland lost the most.
-- In the UMAP, win rate, EPA per play, success rate, and touchdowns per game all rise toward the same region, and Super Bowl champions group there. Safe to say these are correlated with one another
-- Buffalo is the favorite to win Super Bowl this year at about 26% and reaches the Super Bowl in 45% of simulations. San Francisco is next at 20%.
-- Jacksonville and Cincinnati follow at about 10% each, and no other team tops 6%.
-- The full-season simulation, even simulating the whole season where it can change the playoff order it shows roughly the same results
+##### Play-Level Analysis
 
+The main variable I compared plays on is `EPA` or `estimated points added`. When this number is above `0` it can be assumed that the play helped the scoring opportunity of the offence. We can see the average and variance of each play though this `EPA`. Splitting punts by outcome `fair catch, downed, touchback, returned, etc.`). As the distance of a punt isn't always what makes it good.
 
-## Shilah's Section: Teams
+Next, I grouped plays into 16 situations. These are; four downs, each down at a different distance group (`1–2, 3–6, 7–10 and 11+ yards`). Within each situation I ranked play calls by `EPA`, `yards` and `success rate` to find the best and worst options. When looking to find each team's best and worst plays `EPA` was used as the deciding factor.
+
+##### Play Recommendations
+
+Using the results composed from above I created a look-up table. This uses a team's history to recommend the best play for a given moment from the team's history. Then to evaluate it I checked how often it matched the coaches play call. Then compared the predicted success rate to what has happened. Then I took the plays that happened and the model predicted to the non-predicted plays.
+
+Then trained a random forest to predict a play's values from pre-snap information. Some of these variables are; `DoP`, `score differential`, `down`, `distance to goal`, `distance to 1st down`, and `time remaining`. I then used this model to find feature importance to see what factors mattered the most. With the top 3 being `dop_off,	0.18823` (DoP of Offence),  `score_differential,	0.14231` (how great the score is between two teams), `down,	0.08729` (what down it is).
+
+##### Season and Super Bowl Forecast
+
+Finally, I created a new model to help me predict the Superbowl. I tested `Logarithmic, Ridge, Lasso and Random Forest`. `Ridge and Lasso` share the lowest `Log-loss and AUC`. I choose `ridge` as there is a lot of data overlap. There is plenty of noise within this data, and `ridge` allows for better use of all `34 variables` I included within my model. Then created a `window` that sums up the previous `15 games` and the `z scores` for each variable. With each play is relative to the season they where played in. This gave us pre-game information to use on the models.
+
+I also took the dimensionality reduction algorithm `UMAP` (`Uniform Manifold Approximation and Projection`). I used it as a way to visually see what makes a team great and to win the Superbowl. I mapped the variables I am testing onto the `2d reduction graph` and looked at importance of variables relative to the Superbowl winner. the best one was `Average EPA per game`.
+
+The models predicted the Superbowl winners in two separate ways. The first way has to do with simulating the rest of the season, creating a bracket and then simulating the playoff bracket. The second model just uses current seeding to create a playoff bracket and simulate from here. Each simulation is run `10,000` times.
+
+#### Results
+
+##### Model
+When looking at the play level, the model's predicted success rates closely matched actual success rates. The calibration curve is sitting loosely on the diagonal, both above and below. This is showing it is too pessimistic to start but then becomes too optimistic about halfway. When looking at plays that matched the models prediction, we can see that the average plays where `0.098 EPA`, compared with `0.026` when it didn't. This shows that following the model does pay off. The Ridge model correctly predicted `64.6%` of games from `2023–2025`, which is better than picking the home team `54.6%`. Unfortunately it is below always picking the betting favorite `67.6%`.
+
+##### Variable Importance
+As shown earlier `DoP` was the most important variable in the random forest. Where we should take a step back is realizing the forest barely beat the simple look-up table from the start. Showing that most of a play's outcome cannot be predicted before the snap. The largest team effect was produced from deep passing. Some notable teams for deep passing are Green Bay, Buffalo and Washington which gained the most, while Chicago and Cleveland lost the most.
+
+At the team-play level, the UMAP showed `win rate`, `EPA`, `success rate` and `touchdowns per game` all increasing toward the same region. This is the region where the Superbowl teams are clustered. With these statistics moving together it reinforces out choice of ridge regression. 
+
+```{r gm-team-umap-labels, echo=FALSE, fig.height=3.75, fig.cap="UMAP of every team-season since 2007"}
+ggplot(will$umap, aes(umap1, umap2, label = sprintf("%s %02d", team, season %% 100))) +
+  geom_text(data = filter(will$umap, !sb_winner), aes(color = made_playoffs), size = 1.7) +
+  geom_text(data = filter(will$umap, sb_winner),
+            color = "#1E8449", fontface = "bold", size = 2) +
+  scale_color_manual(values = c("made playoffs" = "#C0392B", "missed playoffs" = "grey55",
+                                "season in progress" = "#2E6DA4")) +
+  labs(color = NULL, caption = "Bold green = Super Bowl champion") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+##### Predictions
+The top predictions that my model has selected to win the Superbowl are as follows. BUF at 26%, SF at 19%, CIN at 12%, JAX at 8%, DET at 7%. The BUF are showing a 44% chance to reach the Superbowl. Our lovely Broncos are only getting shown to win 1% of the time. BUF made it to the Superbowl on 44% of all simulations.
+
+```{r gm-sb-plot, echo=FALSE, fig.height=2.7, fig.cap="Chance to win the Super Bowl from 10,000 simulations", warning=FALSE}
+will$outlook %>%
+  select(team, conf, sb_win_all_sims) %>%
+  left_join(select(will$bracket, team, seed, champion), by = "team") %>%
+  filter(sb_win_all_sims >= 0.005 | !is.na(champion)) %>%
+  pivot_longer(c(sb_win_all_sims, champion)) %>%
+  mutate(name = recode(name, champion = "Projected bracket (fixed field)",
+                       sb_win_all_sims = "Full season simulation (field can change)")) %>%
+  ggplot(aes(value, reorder(team, value), fill = name)) +
+  geom_col(position = "dodge") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("grey60", "#C0392B")) +
+  labs(x = "Chance to win the Super Bowl", y = NULL, fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+\FloatBarrier
+
+# Shilah's Section: Teams
 
 #### Data Collection:
   For my contribution to the project, I collected team-level statistics from the nflreadr package in R, using data from the 1999 through 2025 NFL seasons. I also collected historical game schedules and results to identify which teams made the playoffs and which teams won the Super Bowl each season. I chose to use statistics from the first 12 weeks of each regular season because I wanted my predictions to reflect the information available at the current point in the 2026 season. I calculated the average of each team's weekly statistics through Week 12 and used these averages as predictors. I also created an additional predictor for remaining strength of schedule (SOS), which measures the average winning percentage of each team's remaining opponents based on games completed through Week 12. I cleaned the data by addressing missing values, removing teams with incomplete historical data, and standardizing historical team abbreviations so that team statistics could be matched with schedules and playoff results.
@@ -49,20 +114,11 @@ In the second stage, I developed models to predict which team would win the Supe
 #### Results:
 For the playoff prediction stage, the Ridge and LASSO models produced test MSE values of approximately 0.1533 and 0.1535, respectively, with Ridge performing slightly better. Regular logistic regression performed poorly compared to the other models. I used Ridge to generate playoff probabilities for all 32 teams in the 2026 season. Based on these predictions, my model selected 14 playoff teams, consisting of seven teams from each conference. In the AFC, my predicted division winners were Buffalo (BUF), Houston (HOU), Cincinnati (CIN), and Kansas City (KC), while Jacksonville (JAX), Denver (DEN), and Pittsburgh (PIT) were selected as wild-card teams. In the NFC, my predicted division winners were Detroit (DET), San Francisco (SF), Dallas (DAL), and Carolina (CAR), while Chicago (CHI), Los Angeles (LA), and Minnesota (MIN) were selected as wild-card teams. Detroit had the highest predicted playoff probability at 94.8%, followed by Buffalo at 91.6% and San Francisco at 86.4%.
 
-```{r}
-#![Predicted 2026 NFL Playoff Teams](playoff_predictions.png){width=80% fig.pos='H'}
-```
-
 For the Super Bowl prediction stage, I compared the same four modeling approaches. The Ridge model produced a test MSE of approximately 0.0293, Random Forest produced 0.0297, and LASSO produced 0.0300. Regular logistic regression performed poorly compared to these models. Although Ridge had the lowest test MSE, I also considered how well each model ranked historical Super Bowl champions. Based on the combined comparison of test MSE and champion rankings, I selected Random Forest for my final predictions. After applying the Random Forest model to the 14 teams selected in the first stage, Cincinnati (CIN) received the highest predicted probability of winning Super Bowl LXI at 15.0%, followed closely by Buffalo (BUF) at 14.9%. Dallas (DAL) ranked third at 13.6%, followed by Houston (HOU) at 12.6% and Jacksonville (JAX) at 11.2%. Based on these results, my model predicts Cincinnati as the most likely team to win Super Bowl LXI, although the probabilities are relatively close among the top teams.
 
-
-(Shilah's graph wasn't working for the draft)
-```{r, echo=FALSE, fig.pos='H', out.width='80%', fig.align='center'}
-# knitr::include_graphics("superbowl_predictions.png")
-```
 \FloatBarrier
 
-## Cody’s Section: Players
+# Cody’s Section: Players
 ```{r include=FALSE}
 source("NFLPlayers.R")
 ```
@@ -107,16 +163,21 @@ ggplot(player_playoff_sim,
 
 These results are limited by the small number of champions (17), similar weekly snapshots within each season, and the lack of direct offensive-line and special-teams stats. The playoff simulation also held team stats at Week 13 and used one projected bracket, even though some teams were close to the playoff cutoff.
 
-## Model Comparison
+\FloatBarrier
 
-[Compare the performance of the models using appropriate evaluation metrics.]
+# Conclusion
 
-## Conclusion
+This project used three different approaches to predict the winner of Super Bowl LXI: `play-level`, `team-level`, and `player-level statistics`. The models did not settle on one clear favorite, but Buffalo, Cincinnati, and San Francisco appeared near the top across the predictions. Will's model favored Buffalo at `26%`, Shilah's favored Cincinnati at `15.0%`, and Cody's player model gave San Francisco the highest probability at `22.4%`. But between each model there was Shared teams, such as BUF, SF and CIN. Although the models didn't agree exactly on many things, they all showed that they where within the same ballpark.
 
-This project used three different approaches to predict the winner of Super Bowl LXI: play-level, team-level, and player-level statistics. The models did not settle on one clear favorite, but Buffalo, Cincinnati, and San Francisco appeared near the top across the predictions. Will's model favored Buffalo at 26%, Shilah's favored Cincinnati at 15.0%, and Cody's player model gave San Francisco the highest probability at 22.4%.
-
+##### Takeaways
 One takeaways was how much the predictions changed depending on which statistics were used. A team might look strong based on its overall record but less impressive when looking at individual player performance or efficiency on each play. This is why looking at only wins and losses does not always tell the whole story. Each approach picked up strengths and weaknesses that the others could miss.
 
+There is a lot to go into a single football game. For such a sport known to be as brutish as it can be, the statistics are fragile and complex with small changes effecting the outcome majorly.
+
+##### Limitations
 There are a few limitations to our models and predictions. Super Bowl winners are very rare, so the models had a limited number of champions to learn from. NFL teams also change throughout a season as players get injured, return to the lineup, or improve, meaning earlier statistics may not reflect how a team looks by playoff time. 
 
+Struggled with missing passing data and dropping important game moments such as fumbles and interceptions. These would have caused the model to weigh different options differently.
+
+##### Next steps
 A good next step would be to combine all three approaches into one model so that play efficiency, team performance, and individual player contributions can be considered together. Updating the predictions each week would also help account for injuries and changes in performance. Even though none of the models are incredibly certain, these results gives a better understanding of what separates the strongest teams and how many different factors can contribute to winning a Super Bowl.
